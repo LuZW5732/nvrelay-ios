@@ -1,0 +1,16 @@
+# Build outputs
+pc-sender/build/
+pc-sender/out/
+ios-app/build/
+ios-app/Frameworks/
+ios-app/*.xcodeproj/
+ios-app/*.xcworkspace/
+*.ipa
+*.xcarchive
+*.exe
+*.obj
+*.pdb
+*.lib
+*.dll
+.DS_Store
+Thumbs.db

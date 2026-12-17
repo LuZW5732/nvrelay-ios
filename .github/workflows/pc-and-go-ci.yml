@@ -1,0 +1,37 @@
+name: Windows sender and Go core
+
+on: [workflow_dispatch, push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go-core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
+      - run: go vet ./...
+      - run: go test -race -v ./...
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure MSVC x64 with Opus
+        run: cmake -S pc-sender -B pc-sender/build -A x64 -DENABLE_OPUS=ON
+      - name: Build Release
+        run: cmake --build pc-sender/build --config Release --parallel
+      - name: Run sender tests
+        run: ctest --test-dir pc-sender/build -C Release --output-on-failure --no-tests=error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts6usb-sender.exe
+          path: pc-sender/build/Release/ts6usb-sender.exe
+          if-no-files-found: error

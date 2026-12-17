@@ -1,0 +1,36 @@
+name: TS6USBStream
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: zh-Hans
+targets:
+  TS6USBStream:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ts6usbstream.app
+        INFOPLIST_FILE: Sources/Info.plist
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "1.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - framework: Frameworks/Ts6usbcore.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: VideoToolbox.framework
+      - sdk: Network.framework
+      - sdk: UIKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: Security.framework
+      - sdk: libz.tbd
+    scheme:
+      gatherCoverageData: false

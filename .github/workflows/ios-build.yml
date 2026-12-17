@@ -1,0 +1,25 @@
+name: iOS unsigned IPA
+
+on: [workflow_dispatch, push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-core/go.mod
+          cache-dependency-path: go-core/go.sum
+      - name: Install XcodeGen
+        run: brew list --versions xcodegen >/dev/null || brew install xcodegen
+      - name: Bind Go, check Swift and package iOS
+        run: bash ios-app/scripts/build-ios.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TS6USBStream-unsigned.ipa
+          path: ios-app/build/TS6USBStream-unsigned.ipa
+          if-no-files-found: error
