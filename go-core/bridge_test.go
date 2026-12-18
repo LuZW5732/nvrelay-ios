@@ -27,7 +27,7 @@ func (s *previewSink) OnVideoFrame(data []byte, key bool, us int64) {
 
 func startLocal(t *testing.T, delegate Delegate) *Engine {
 	t.Helper()
-	e, err := NewEngine(&Config{ListenAddr: "127.0.0.1:0", EnablePreview: delegate != nil}, delegate)
+	e, err := NewEngine(&Config{ListenAddr: "127.0.0.1:0", DeviceListenAddr: "127.0.0.1:0", EnablePreview: delegate != nil}, delegate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,12 @@ func startLocal(t *testing.T, delegate Delegate) *Engine {
 
 func dialPC(t *testing.T, e *Engine) net.Conn {
 	t.Helper()
-	c, err := net.DialTimeout("tcp", e.run.listener.Addr().String(), 2*time.Second)
+	return dialSource(t, e.run.listener)
+}
+
+func dialSource(t *testing.T, ln net.Listener) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

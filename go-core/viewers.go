@@ -25,6 +25,9 @@ func (e *Engine) startPublish() error {
 	if !e.connected() {
 		return errors.New("TS6 is not connected")
 	}
+	if !e.run.streams.Supported() {
+		return errors.New("TS6 server does not advertise STREAM_P2P")
+	}
 	if e.pub != nil {
 		select {
 		case <-e.pub.done:
@@ -37,10 +40,10 @@ func (e *Engine) startPublish() error {
 	}
 	r := e.run
 	e.mu.Lock()
-	s := e.sender
+	s := e.sources[e.status.ActiveSource]
 	if s == nil || s.config.FPS == 0 {
 		e.mu.Unlock()
-		return errors.New("waiting for PC STREAM_CONFIG")
+		return errors.New("waiting for active source STREAM_CONFIG")
 	}
 	hasAudio := s.config.AudioSampleRate != 0
 	e.mu.Unlock()
@@ -198,7 +201,8 @@ func (e *Engine) serveViewers(ctx context.Context, r *session, p *publication) e
 				return errors.New("TS6 publisher left its channel")
 			}
 			e.mu.Lock()
-			changed := e.sender != nil && e.sender.config.FPS != 0 && (e.sender.config.AudioSampleRate != 0) != p.hasAudio
+			s := e.sources[e.status.ActiveSource]
+			changed := s != nil && s.config.FPS != 0 && (s.config.AudioSampleRate != 0) != p.hasAudio
 			e.mu.Unlock()
 			if changed {
 				return errors.New("audio configuration changed, restart publication")

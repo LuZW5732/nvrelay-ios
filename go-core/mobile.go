@@ -13,17 +13,19 @@ import (
 // An empty IdentityPath uses an ephemeral identity. DefaultChannel accepts
 // a channel name or decimal ID. StunURLs accepts commas and line breaks.
 type Config struct {
-	ServerAddress  string
-	Nickname       string
-	ServerPassword string
-	IdentityPath   string
-	DefaultChannel string
-	StreamName     string
-	ListenAddr     string
-	IceUDPPort     int
-	StunURLs       string
-	MaxViewers     int
-	EnablePreview  bool
+	ServerAddress    string
+	Nickname         string
+	ServerPassword   string
+	IdentityPath     string
+	DefaultChannel   string
+	StreamName       string
+	ListenAddr       string
+	IceUDPPort       int
+	StunURLs         string
+	MaxViewers       int
+	EnablePreview    bool
+	DeviceListenAddr string // ReplayKit TSUSB endpoint, defaults to 127.0.0.1:12346.
+	ActiveSource     string // pc_usb (default) or device_screen.
 }
 
 // Delegate receives callbacks on Go worker threads. Copy annexB before
@@ -34,6 +36,28 @@ type Delegate interface {
 	OnLog(level string, message string)
 }
 
+// Optional delegates run on Go workers. Copy byte slices before retaining
+// them in Swift and dispatch UI updates to the main queue.
+type ClientDelegate interface {
+	OnTreeJSON(treeJSON string)
+	OnChatMessageJSON(messageJSON string)
+}
+
+type VoiceDelegate interface {
+	OnVoicePacket(clientID int, opus []byte, codec int, seq int)
+}
+
+type WatchDelegate interface {
+	OnWatchVideoFrame(annexB []byte, keyframe bool, timestampUs int64)
+	OnWatchAudioOpus(opus []byte)
+	OnWatchState(streamID string, active bool, errMsg string)
+}
+
+const (
+	pcUSB        = "pc_usb"
+	deviceScreen = "device_screen"
+)
+
 // Engine serializes lifecycle calls separately from ingest and status reads.
 type Engine struct {
 	cfg          Config
@@ -41,12 +65,19 @@ type Engine struct {
 	video, audio *webrtc.TrackLocalStaticSample
 
 	life sync.Mutex
-	run  *session
+	run  *session // writes require life and mu, reads require either
 	pub  *publication
 
-	mu     sync.Mutex
-	sender *sender
-	status snapshot
+	mu             sync.Mutex
+	sources        map[string]*sender
+	generation     uint64
+	clientDelegate ClientDelegate
+	voiceDelegate  VoiceDelegate
+	watchDelegate  WatchDelegate
+	watch          *watchSession
+	watchStateDone chan struct{}
+	route          sync.RWMutex // serialize switches with media writes and IDR routing
+	status         snapshot
 }
 
 func NewEngine(cfg *Config, delegate Delegate) (*Engine, error) {
@@ -57,6 +88,15 @@ func NewEngine(cfg *Config, delegate Delegate) (*Engine, error) {
 	c.ServerAddress = strings.TrimSpace(c.ServerAddress)
 	if c.ListenAddr == "" {
 		c.ListenAddr = "127.0.0.1:12345"
+	}
+	if c.DeviceListenAddr == "" {
+		c.DeviceListenAddr = "127.0.0.1:12346"
+	}
+	if c.ActiveSource == "" {
+		c.ActiveSource = pcUSB
+	}
+	if c.ActiveSource != pcUSB && c.ActiveSource != deviceScreen {
+		return nil, errors.New("invalid active source")
 	}
 	if c.Nickname == "" {
 		c.Nickname = "TS6USBStream"
@@ -77,7 +117,7 @@ func NewEngine(cfg *Config, delegate Delegate) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{cfg: c, delegate: delegate, video: video, audio: audio, status: snapshot{StreamName: c.StreamName}}, nil
+	return &Engine{cfg: c, delegate: delegate, video: video, audio: audio, sources: make(map[string]*sender), status: snapshot{StreamName: c.StreamName, ActiveSource: c.ActiveSource}}, nil
 }
 
 func (e *Engine) Start() error { return e.control(e.start) }
@@ -107,10 +147,65 @@ func (e *Engine) StatusJSON() string {
 }
 
 func (e *Engine) RequestKeyframe() {
+	e.route.RLock()
+	defer e.route.RUnlock()
 	e.mu.Lock()
-	s := e.sender
+	s := e.sources[e.status.ActiveSource]
 	e.mu.Unlock()
 	if s != nil {
-		s.requestKeyframe()
+		s.requestKeyframe(false)
 	}
+}
+
+func (e *Engine) SetActiveSource(mode string) error {
+	if mode != pcUSB && mode != deviceScreen {
+		return errors.New("invalid active source")
+	}
+	e.route.Lock()
+	defer e.route.Unlock()
+	e.mu.Lock()
+	if e.status.ActiveSource == mode {
+		e.mu.Unlock()
+		return nil
+	}
+	e.status.ActiveSource = mode
+	e.generation++
+	// Discard queued old frames to leave room for the new source's IDR.
+	// route excludes concurrent producers, but observe can still drain.
+	if r := e.run; r != nil {
+		for range len(r.preview) {
+			select {
+			case <-r.preview:
+			default:
+			}
+		}
+	}
+	e.syncSourceLocked()
+	s := e.sources[mode]
+	e.mu.Unlock()
+	if s != nil {
+		s.requestKeyframe(true)
+	}
+	return nil
+}
+
+func (e *Engine) SetClientDelegate(d ClientDelegate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.clientDelegate = d
+	if e.run != nil {
+		e.run.notifyTree()
+	}
+}
+
+func (e *Engine) SetVoiceDelegate(d VoiceDelegate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.voiceDelegate = d
+}
+
+func (e *Engine) SetWatchDelegate(d WatchDelegate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.watchDelegate = d
 }

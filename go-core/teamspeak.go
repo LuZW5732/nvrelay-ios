@@ -40,6 +40,10 @@ func loadIdentity(ctx context.Context, path string) (*identity.Identity, error) 
 	if err != nil {
 		return nil, err
 	}
+	return saveIdentity(path, id, newFile)
+}
+
+func saveIdentity(path string, id *identity.Identity, newFile bool) (*identity.Identity, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -75,6 +79,43 @@ func loadIdentity(ctx context.Context, path string) (*identity.Identity, error) 
 	return id, nil
 }
 
+// ExportIdentity returns a private key. Never log the result.
+func (e *Engine) ExportIdentity() (string, error) {
+	e.life.Lock()
+	defer e.life.Unlock()
+	if e.cfg.IdentityPath == "" {
+		return "", errors.New("IdentityPath is required")
+	}
+	raw, err := os.ReadFile(e.cfg.IdentityPath)
+	if err != nil {
+		return "", err
+	}
+	id, err := identity.Parse(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return "", identity.ErrInvalidFormat
+	}
+	return id.Export(), nil
+}
+
+// ImportIdentity replaces the file atomically. A connected session keeps its
+// current identity, so require it to be stopped before changing keys.
+func (e *Engine) ImportIdentity(raw string) error {
+	e.life.Lock()
+	defer e.life.Unlock()
+	if e.cfg.IdentityPath == "" {
+		return errors.New("IdentityPath is required")
+	}
+	if e.run != nil && e.run.client != nil {
+		return errors.New("stop TS6 before importing an identity")
+	}
+	id, err := identity.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return identity.ErrInvalidFormat
+	}
+	_, err = saveIdentity(e.cfg.IdentityPath, id, false)
+	return err
+}
+
 func (e *Engine) connect(r *session) error {
 	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
 	defer cancel()
@@ -107,12 +148,11 @@ func (e *Engine) connect(r *session) error {
 			e.record(fmt.Errorf("TS6 signaling: %w", err))
 		}
 	})
+	e.subscribe(r)
 	if err := c.Connect(ctx); err != nil {
 		return err
 	}
-	if !r.streams.Supported() {
-		return errors.New("TS6 server does not advertise STREAM_P2P")
-	}
+
 	if err := c.WaitView(ctx); err != nil {
 		return err
 	}
@@ -130,10 +170,19 @@ func (e *Engine) connect(r *session) error {
 			return fmt.Errorf("default channel: %w", err)
 		}
 	}
-	return nil
+	sub, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	if err := c.SubscribeAllChannels(sub); err != nil {
+		r.warning = fmt.Sprintf("SubscribeAllChannels: %v", err)
+	}
+	r.voice, err = c.NewVoiceReceiver(client.VoiceReceiverOptions{})
+	return err
 }
 
 func (r *session) disconnect() {
+	if r.voice != nil {
+		_ = r.voice.Close()
+	}
 	if r.streams != nil {
 		call, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = r.streams.Close(call)
@@ -149,25 +198,47 @@ func (r *session) disconnect() {
 	}
 }
 
+func (e *Engine) clearTSLocked() {
+	e.status.TS6Connected = false
+	e.status.ServerName, e.status.ChannelID = "", ""
+	e.status.SelfClientID = 0
+	e.status.InputMuted, e.status.OutputMuted, e.status.Away = false, false, false
+}
+
 func (e *Engine) refreshTS(r *session) {
 	if r.client == nil {
 		return
 	}
+	c := r.client
+	view := c.View()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if r.ctx.Err() != nil {
+	if r != e.run || r.ctx.Err() != nil {
 		return
 	}
-	connected := r.client.Status() == client.StatusConnected
-	if connected {
-		e.status.ChannelID = fmt.Sprint(r.client.ChannelID())
-	} else {
-		e.status.ChannelID = ""
+	if c.Status() != client.StatusConnected {
 		if e.status.TS6Connected {
 			e.status.LastError = "disconnected from TS6"
 		}
+		e.clearTSLocked()
+		clear(r.talking)
+		if e.watch != nil {
+			e.watch.cancel()
+		}
+		return
 	}
-	e.status.TS6Connected = connected
+	e.status.TS6Connected = true
+	e.status.ChannelID = fmt.Sprint(c.ChannelID())
+	e.status.ServerName = view.ServerName()
+	e.status.SelfClientID = int(c.ClientID())
+	if self := view.Self; self != nil {
+		input, output, away := enabled(self.IsInputMuted), enabled(self.IsOutputMuted), enabled(self.IsAway)
+		if r.selfPending && (e.status.InputMuted != input || e.status.OutputMuted != output || e.status.Away != away) {
+			return
+		}
+		r.selfPending = false
+		e.status.InputMuted, e.status.OutputMuted, e.status.Away = input, output, away
+	}
 }
 
 func (e *Engine) connected() bool {
@@ -238,6 +309,9 @@ func (e *Engine) move(target string) error {
 	r := e.run
 	id, err := channelID(r.client, target)
 	if err != nil || r.client.ChannelID() == id {
+		return err
+	}
+	if err := e.stopWatch(); err != nil {
 		return err
 	}
 	if err := e.stopPublish(); err != nil {

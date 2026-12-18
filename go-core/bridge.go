@@ -17,20 +17,29 @@ import (
 )
 
 type snapshot struct {
-	TS6Connected bool   `json:"ts6_connected"`
-	USBConnected bool   `json:"usb_connected"`
-	Publishing   bool   `json:"publishing"`
-	ChannelID    string `json:"channel_id"`
-	StreamName   string `json:"stream_name"`
-	Viewers      int    `json:"viewers"`
-	VideoFrames  int64  `json:"video_frames"`
-	AudioFrames  int64  `json:"audio_frames"`
-	VideoBytes   int64  `json:"video_bytes"`
-	Keyframes    int64  `json:"keyframes"`
-	Width        int    `json:"width"`
-	Height       int    `json:"height"`
-	FPS          int    `json:"fps"`
-	LastError    string `json:"last_error"`
+	ActiveSource          string `json:"active_source"`
+	PCUSBConnected        bool   `json:"pc_usb_connected"`
+	DeviceScreenConnected bool   `json:"device_screen_connected"`
+	WatchingStreamID      string `json:"watching_stream_id"`
+	ServerName            string `json:"server_name"`
+	SelfClientID          int    `json:"self_client_id"`
+	InputMuted            bool   `json:"input_muted"`
+	OutputMuted           bool   `json:"output_muted"`
+	Away                  bool   `json:"away"`
+	TS6Connected          bool   `json:"ts6_connected"`
+	USBConnected          bool   `json:"usb_connected"`
+	Publishing            bool   `json:"publishing"`
+	ChannelID             string `json:"channel_id"`
+	StreamName            string `json:"stream_name"`
+	Viewers               int    `json:"viewers"`
+	VideoFrames           int64  `json:"video_frames"`
+	AudioFrames           int64  `json:"audio_frames"`
+	VideoBytes            int64  `json:"video_bytes"`
+	Keyframes             int64  `json:"keyframes"`
+	Width                 int    `json:"width"`
+	Height                int    `json:"height"`
+	FPS                   int    `json:"fps"`
+	LastError             string `json:"last_error"`
 }
 
 func (s snapshot) json() string {
@@ -39,15 +48,40 @@ func (s snapshot) json() string {
 }
 
 type session struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	listener net.Listener
-	done     chan struct{}
-	preview  chan *Frame
-	client   *client.Client
-	streams  *stream.Streams
-	network  *mediaNetwork
-	api      *webrtc.API
+	ctx            context.Context
+	cancel         context.CancelFunc
+	listener       net.Listener
+	deviceListener net.Listener
+	listeners      sync.WaitGroup
+	preview        chan previewFrame
+	treeChanged    chan struct{}
+	messages       chan chatMessage
+	talking        map[int]time.Time // guarded by Engine.mu
+	selfPending    bool              // local mute settings awaiting the matching view notification
+	warning        string
+	voice          *client.VoiceReceiver
+	client         *client.Client
+	streams        *stream.Streams
+	network        *mediaNetwork
+	api            *webrtc.API
+}
+
+type previewFrame struct {
+	*Frame
+	source     *sender
+	generation uint64
+}
+
+func (e *Engine) syncSourceLocked() {
+	e.status.PCUSBConnected = e.sources[pcUSB] != nil
+	e.status.DeviceScreenConnected = e.sources[deviceScreen] != nil
+	s := e.sources[e.status.ActiveSource]
+	e.status.USBConnected = s != nil
+	var cfg StreamConfig
+	if s != nil {
+		cfg = s.config
+	}
+	e.status.Width, e.status.Height, e.status.FPS = cfg.Width, cfg.Height, cfg.FPS
 }
 
 type sender struct {
@@ -87,26 +121,39 @@ func (e *Engine) start() error {
 	if err != nil {
 		return err
 	}
-	r := &session{listener: ln, done: make(chan struct{})}
+	device, err := net.Listen("tcp", e.cfg.DeviceListenAddr)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("device listener: %w", err)
+	}
+	r := &session{listener: ln, deviceListener: device, treeChanged: make(chan struct{}, 1), messages: make(chan chatMessage, 128), talking: make(map[int]time.Time)}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	if e.cfg.ServerAddress != "" {
 		if err := e.connect(r); err != nil {
 			r.cancel()
+			_ = device.Close()
 			_ = ln.Close()
 			r.disconnect()
 			return err
 		}
 	}
 	e.mu.Lock()
-	e.status = snapshot{StreamName: e.cfg.StreamName}
-	e.mu.Unlock()
-	e.run = r
-	e.refreshTS(r)
+	e.status = snapshot{StreamName: e.cfg.StreamName, ActiveSource: e.status.ActiveSource}
 	if e.delegate != nil && e.cfg.EnablePreview {
-		r.preview = make(chan *Frame, 2)
+		r.preview = make(chan previewFrame, 2)
 	}
-	go e.accept(r)
+	e.run = r
+	e.mu.Unlock()
+	e.refreshTS(r)
+	r.listeners.Add(2)
+	go e.accept(r, pcUSB, ln)
+	go e.accept(r, deviceScreen, device)
 	go e.observe(r)
+	go e.clientEvents(r)
+	if r.voice != nil {
+		go e.receiveVoice(r)
+	}
+	r.notifyTree()
 	return nil
 }
 
@@ -117,21 +164,16 @@ func (e *Engine) stop() error {
 	}
 	r.cancel()
 	_ = r.listener.Close()
-	e.mu.Lock()
-	s := e.sender
-	e.mu.Unlock()
-	if s != nil {
-		_ = s.conn.Close()
-	}
+	_ = r.deviceListener.Close()
+	watchErr := e.stopWatch()
 	err := e.stopPublish()
-	<-r.done
+	r.listeners.Wait()
 	r.disconnect()
-	e.run = nil
 	e.mu.Lock()
-	e.status.TS6Connected = false
-	e.status.ChannelID = ""
+	e.run = nil
+	e.clearTSLocked()
 	e.mu.Unlock()
-	return err
+	return errors.Join(err, watchErr)
 }
 
 // Keep slow UI work off the media path. A delegate may call back into Stop,
@@ -145,9 +187,18 @@ func (e *Engine) observe(r *session) {
 		case <-r.ctx.Done():
 			return
 		case f := <-r.preview:
-			e.delegate.OnVideoFrame(f.Payload, f.Flags&flagKeyframe != 0, f.TimestampUs)
+			e.mu.Lock()
+			current := r.ctx.Err() == nil && f.generation == e.generation && f.source == e.sources[e.status.ActiveSource]
+			e.mu.Unlock()
+			if current {
+				e.delegate.OnVideoFrame(f.Payload, f.Flags&flagKeyframe != 0, f.TimestampUs)
+			}
 		case <-tick.C:
-			e.refreshTS(r)
+			// View changes are event-driven. Avoid cloning a large roster
+			// on every status tick while the server is idle.
+			if r.client != nil && r.client.Status() != client.StatusConnected {
+				e.refreshTS(r)
+			}
 			if e.delegate != nil {
 				e.mu.Lock()
 				status := e.status
@@ -162,8 +213,8 @@ func (e *Engine) observe(r *session) {
 	}
 }
 
-func (e *Engine) accept(r *session) {
-	defer close(r.done)
+func (e *Engine) accept(r *session, mode string, listener net.Listener) {
+	defer r.listeners.Done()
 	var previous *sender
 	var finished chan struct{}
 	defer func() {
@@ -173,7 +224,7 @@ func (e *Engine) accept(r *session) {
 		}
 	}()
 	for {
-		conn, err := r.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			if r.ctx.Err() == nil {
 				e.record(err)
@@ -198,8 +249,8 @@ func (e *Engine) accept(r *session) {
 			_ = conn.Close()
 			return
 		}
-		e.sender = s
-		e.status.USBConnected = true
+		e.sources[mode] = s
+		e.syncSourceLocked()
 		e.mu.Unlock()
 		previous = s
 		finished = make(chan struct{})
@@ -208,9 +259,8 @@ func (e *Engine) accept(r *session) {
 			err := e.ingest(r, s)
 			_ = conn.Close()
 			e.mu.Lock()
-			e.sender = nil
-			e.status.USBConnected = false
-			e.status.Width, e.status.Height, e.status.FPS = 0, 0, 0
+			delete(e.sources, mode)
+			e.syncSourceLocked()
 			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && r.ctx.Err() == nil {
 				e.status.LastError = err.Error()
 			}
@@ -261,7 +311,7 @@ func (e *Engine) ingest(r *session, s *sender) error {
 			}
 			e.mu.Lock()
 			s.config = cfg
-			e.status.Width, e.status.Height, e.status.FPS = cfg.Width, cfg.Height, cfg.FPS
+			e.syncSourceLocked()
 			e.mu.Unlock()
 		case videoH264, audioOpus:
 			if cfg.FPS == 0 {
@@ -278,6 +328,15 @@ func (e *Engine) ingest(r *session, s *sender) error {
 					return errors.New("Opus received while audio disabled")
 				}
 				duration = audioClock.next(uint32(f.TimestampUs), 20*time.Millisecond)
+			}
+			e.route.RLock()
+			e.mu.Lock()
+			active := e.sources[e.status.ActiveSource] == s
+			generation := e.generation
+			e.mu.Unlock()
+			if !active {
+				e.route.RUnlock()
+				continue
 			}
 			// A failed viewer write does not interrupt the remaining bindings.
 			if err := track.WriteSample(media.Sample{Data: f.Payload, Duration: duration}); err != nil {
@@ -296,12 +355,13 @@ func (e *Engine) ingest(r *session, s *sender) error {
 			e.mu.Unlock()
 			if video && r.preview != nil {
 				select {
-				case r.preview <- f:
+				case r.preview <- previewFrame{f, s, generation}:
 				default:
 				}
 			}
+			e.route.RUnlock()
 		default:
-			return fmt.Errorf("unexpected PC frame %#x", f.Type)
+			return fmt.Errorf("unexpected TSUSB frame %#x", f.Type)
 		}
 	}
 }
@@ -314,10 +374,10 @@ func (s *sender) send(f *Frame) error {
 	return writeFrame(s.conn, f)
 }
 
-func (s *sender) requestKeyframe() {
+func (s *sender) requestKeyframe(force bool) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if time.Since(s.lastIDR) < 500*time.Millisecond {
+	if !force && time.Since(s.lastIDR) < 500*time.Millisecond {
 		return
 	}
 	if err := s.send(ForceIDR()); err != nil {
