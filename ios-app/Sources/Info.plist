@@ -20,6 +20,12 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过本地 TCP 接收电脑画面和声音，并通过 STUN 和 WebRTC 与 TeamSpeak 观众建立连接。</string>
     <key>UIApplicationSupportsIndirectInputEvents</key>

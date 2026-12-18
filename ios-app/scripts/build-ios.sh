@@ -26,9 +26,10 @@ export PATH="$GOBIN:$PATH"
 go version
 xcodebuild -version
 xcodegen --version
-plutil -lint Sources/Info.plist
-swift_args=(-typecheck -parse-as-library -swift-version 5 -sdk "$sdk" -target arm64-apple-ios16.0)
-xcrun swiftc "${swift_args[@]}" Sources/*.swift
+plutil -lint Sources/Info.plist WidgetExtension/Info.plist
+swift_args=(-typecheck -parse-as-library -swift-version 5 -sdk "$sdk" -target arm64-apple-ios16.2)
+xcrun swiftc "${swift_args[@]}" Sources/*.swift Shared/*.swift
+xcrun swiftc "${swift_args[@]}" -application-extension WidgetExtension/*.swift Shared/*.swift
 
 install_tool() {
     local name=$1
@@ -48,12 +49,12 @@ ln -s "$app" "$stage/ios-app"
 (
     cd "$stage/go-core"
     go get -tool "golang.org/x/mobile/cmd/gobind@$mobile_version"
-    gomobile bind -target=ios -iosversion=16.0 -o ../ios-app/Frameworks/Ts6usbcore.xcframework .
+    gomobile bind -target=ios -iosversion=16.2 -o ../ios-app/Frameworks/Ts6usbcore.xcframework .
 )
 
 # Check the real Clang-imported names, Swift throws conversion and delegate conformance.
 [[ -d "$framework/ios-arm64/Ts6usbcore.framework" ]] || fail "Missing arm64 device slice."
-xcrun swiftc "${swift_args[@]}" -F "$framework/ios-arm64" -D REQUIRE_TS6_CORE Sources/*.swift
+xcrun swiftc "${swift_args[@]}" -F "$framework/ios-arm64" -D REQUIRE_TS6_CORE Sources/*.swift Shared/*.swift
 xcodegen generate
 xcodebuild -project TS6USBStream.xcodeproj -scheme TS6USBStream \
     -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
@@ -63,6 +64,9 @@ xcodebuild -project TS6USBStream.xcodeproj -scheme TS6USBStream \
 
 product="$build/DerivedData/Build/Products/Release-iphoneos/TS6USBStream.app"
 [[ -x "$product/TS6USBStream" ]] || fail "Missing device executable."
+widget="$product/PlugIns/TS6USBStreamWidget.appex"
+[[ -d "$widget" && -x "$widget/TS6USBStreamWidget" ]] || fail "Missing embedded Live Activity widget."
+plutil -lint "$widget/Info.plist"
 mkdir "$stage/Payload"
 ditto "$product" "$stage/Payload/TS6USBStream.app"
 (

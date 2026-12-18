@@ -18,6 +18,8 @@ struct EngineSettings {
     var maxViewers = 4
     var listenAddr = "127.0.0.1:12345"
     var enablePreview = true
+    var enableBackgroundKeepAlive = true
+    var enableLiveActivity = true
 
     init(defaults: UserDefaults = .standard) {
         serverAddress = defaults.string(forKey: "ServerAddress") ?? serverAddress
@@ -29,6 +31,8 @@ struct EngineSettings {
         maxViewers = defaults.object(forKey: "MaxViewers") as? Int ?? maxViewers
         listenAddr = defaults.string(forKey: "ListenAddr") ?? listenAddr
         enablePreview = defaults.object(forKey: "EnablePreview") as? Bool ?? enablePreview
+        enableBackgroundKeepAlive = defaults.object(forKey: "EnableBackgroundKeepAlive") as? Bool ?? enableBackgroundKeepAlive
+        enableLiveActivity = defaults.object(forKey: "EnableLiveActivity") as? Bool ?? enableLiveActivity
     }
 
     func save(to defaults: UserDefaults = .standard) {
@@ -41,6 +45,8 @@ struct EngineSettings {
         defaults.set(maxViewers, forKey: "MaxViewers")
         defaults.set(listenAddr, forKey: "ListenAddr")
         defaults.set(enablePreview, forKey: "EnablePreview")
+        defaults.set(enableBackgroundKeepAlive, forKey: "EnableBackgroundKeepAlive")
+        defaults.set(enableLiveActivity, forKey: "EnableLiveActivity")
     }
 }
 
@@ -74,16 +80,48 @@ struct TSChannel: Codable, Identifiable {
 @MainActor
 final class EngineManager: ObservableObject {
     @Published var settings = EngineSettings() {
-        didSet { settings.save() }
+        didSet {
+            settings.save()
+            if settings.enableBackgroundKeepAlive != oldValue.enableBackgroundKeepAlive ||
+                settings.enableLiveActivity != oldValue.enableLiveActivity {
+                resumeServices()
+            }
+        }
     }
     @Published private(set) var status = EngineStatus()
     @Published private(set) var channels: [TSChannel] = []
     @Published private(set) var logs: [String] = []
-    @Published private(set) var running = false
+    @Published private(set) var running = false {
+        didSet {
+            guard oldValue != running else { return }
+            UIApplication.shared.isIdleTimerDisabled = running
+            if running {
+                resumeServices()
+            } else {
+                keepAlive.stop()
+                liveActivity.stop()
+            }
+        }
+    }
     @Published private(set) var busy = false
     @Published private(set) var preview = PreviewRenderer()
     private let worker = CoreWorker()
+    private lazy var keepAlive = BackgroundKeepAlive { [weak self] in self?.log($0) }
+    private let liveActivity = LiveActivityController()
     private var sessionID = UUID()
+
+    func resumeServices() {
+        guard running else { return }
+        if settings.enableBackgroundKeepAlive { keepAlive.start() }
+        else { keepAlive.stop() }
+        if settings.enableLiveActivity { updateActivity() }
+        else { liveActivity.stop() }
+    }
+
+    private func updateActivity() {
+        guard running, settings.enableLiveActivity else { return }
+        liveActivity.update(status: status, settings: settings, log: log)
+    }
 
     func connect() {
         guard !running, !busy else { return }
@@ -102,9 +140,8 @@ final class EngineManager: ObservableObject {
         run {
             do {
                 let json = try await self.worker.start(options, delegate: delegate)
-                self.running = true
-                UIApplication.shared.isIdleTimerDisabled = true
                 self.applyStatus(json)
+                self.running = true
                 self.log("已启动监听 · \(options.listenAddr)")
                 if self.status.connected { try await self.loadChannels() }
             } catch {
@@ -120,6 +157,7 @@ final class EngineManager: ObservableObject {
     func disconnect() {
         guard running, !busy else { return }
         sessionID = UUID()
+        running = false
         run {
             await self.worker.stop()
             self.reset()
@@ -182,6 +220,7 @@ final class EngineManager: ObservableObject {
                 log(next.publishing ? "已开始共享屏幕" : "已停止共享")
             }
             status = next
+            updateActivity()
         } catch {
             log("无法解析引擎状态 · \(error.localizedDescription)")
         }
@@ -193,7 +232,6 @@ final class EngineManager: ObservableObject {
         status = EngineStatus()
         channels = []
         running = false
-        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     private func log(_ line: String) {

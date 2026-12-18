@@ -5,6 +5,7 @@ import UIKit
 
 struct PreviewLayerView: UIViewRepresentable {
     let renderer: PreviewRenderer
+    var videoGravity: AVLayerVideoGravity = .resizeAspect
 
     final class Surface: UIView {
         override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
@@ -18,16 +19,18 @@ struct PreviewLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Surface, context: Context) {
-        guard view.renderer !== renderer,
-              let layer = view.layer as? AVSampleBufferDisplayLayer else { return }
-        view.renderer?.attach(nil)
+        guard let layer = view.layer as? AVSampleBufferDisplayLayer else { return }
+        layer.videoGravity = videoGravity
+        guard view.renderer !== renderer else { return }
+        view.renderer?.detach(layer)
         view.renderer = renderer
-        layer.videoGravity = .resizeAspect
         renderer.attach(layer)
     }
 
     static func dismantleUIView(_ view: Surface, coordinator: ()) {
-        view.renderer?.attach(nil)
+        guard let layer = view.layer as? AVSampleBufferDisplayLayer else { return }
+        view.renderer?.detach(layer)
+        view.renderer = nil
     }
 }
 
@@ -51,9 +54,16 @@ final class PreviewRenderer {
         needsIDR = true
         lock.withLock {
             generation &+= 1
+            // Older deliveries must not consume the new layer's first IDR slot.
+            pending = 0
             attached = next != nil
             discontinuity = true
         }
+    }
+
+    @MainActor func detach(_ target: AVSampleBufferDisplayLayer) {
+        guard self.layer === target else { return }
+        attach(nil)
     }
 
     @MainActor func clear() { attach(layer) }
@@ -74,11 +84,13 @@ final class PreviewRenderer {
         guard let ticket else { return }
         let owned = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: $0.count) }
         queue.async { [self] in
+            guard lock.withLock({ ticket == generation }) else { return }
             let sample = converter.sample(owned, keyframe: keyframe, timestampUs: timestampUs)
             DispatchQueue.main.async { [self] in
                 let current = lock.withLock {
+                    guard ticket == generation else { return false }
                     pending -= 1
-                    return ticket == generation
+                    return true
                 }
                 guard current, let layer else { return }
                 if layer.status == .failed || layer.requiresFlushToResumeDecoding {

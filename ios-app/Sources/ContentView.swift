@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 struct ContentView: View {
@@ -5,6 +6,7 @@ struct ContentView: View {
     @State private var selectedChannel = ""
     @State private var editingSettings = false
     @State private var blackout = false
+    @State private var fullScreenPreview = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var status: EngineStatus { engine.status }
@@ -47,12 +49,23 @@ struct ContentView: View {
         }
         .statusBarHidden(blackout)
         .persistentSystemOverlays(blackout ? .hidden : .automatic)
+        .fullScreenCover(isPresented: $fullScreenPreview) {
+            FullScreenPreviewView(engine: engine)
+        }
         .onChange(of: engine.channels.map(\.id)) { ids in
             if !ids.contains(selectedChannel) {
                 selectedChannel = ids.contains(status.channelID) ? status.channelID : ""
             }
         }
-        .onChange(of: engine.running) { if !$0 { blackout = false } }
+        .onChange(of: engine.running) { running in
+            if !running {
+                fullScreenPreview = false
+                blackout = false
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { engine.resumeServices() }
+        }
         .onAppear { editingSettings = ingestOnly && !engine.running }
     }
 
@@ -72,21 +85,39 @@ struct ContentView: View {
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
 
+            Toggle("后台保活（返回桌面不断流）", isOn: $engine.settings.enableBackgroundKeepAlive)
+            Toggle("灵动岛实时状态", isOn: $engine.settings.enableLiveActivity)
             Toggle("本机画面预览", isOn: $engine.settings.enablePreview)
             if engine.settings.enablePreview && engine.running && !blackout && scenePhase == .active {
-                PreviewLayerView(renderer: engine.preview)
+                Color.black
                     .aspectRatio(status.width > 0 && status.height > 0
                                  ? CGFloat(status.width) / CGFloat(status.height) : 16.0 / 9.0,
                                  contentMode: .fit)
                     .frame(maxHeight: 340)
                     .overlay {
+                        if !fullScreenPreview {
+                            PreviewLayerView(renderer: engine.preview)
+                                .onAppear { engine.requestKeyframe() }
+                        }
                         if !status.usbConnected {
                             Label("等待电脑发送画面", systemImage: "desktopcomputer")
                                 .font(.callout).foregroundStyle(.white)
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture { fullScreenPreview = true }
+                    .overlay(alignment: .topTrailing) {
+                        Button { fullScreenPreview = true } label: {
+                            Label("全屏预览", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.bold())
+                                .padding(9)
+                                .foregroundStyle(.white)
+                                .background(.black.opacity(0.65), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .onAppear { engine.requestKeyframe() }
             }
         }
     }
@@ -138,7 +169,7 @@ struct ContentView: View {
             }
             .disabled(!engine.running || engine.busy)
         } footer: {
-            Text("双击退出黑屏。请保持应用在前台，锁屏或切到后台可能中断推流。")
+            Text("双击退出黑屏。后台保活使用静音播放，系统中断或 USB 断开仍可能影响推流。")
         }
     }
 
@@ -204,5 +235,92 @@ struct ContentView: View {
                 Text(line).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
             }
         }
+    }
+}
+
+private struct FullScreenPreviewView: View {
+    @ObservedObject var engine: EngineManager
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var fillScreen = false
+    @State private var showHUD = true
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if engine.running && scenePhase == .active {
+                PreviewLayerView(renderer: engine.preview,
+                                 videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect)
+                    .ignoresSafeArea()
+                    .onAppear { engine.requestKeyframe() }
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { tap in
+            switch tap {
+            case .first: dismiss()
+            case .second: withAnimation(.easeInOut(duration: 0.18)) { showHUD.toggle() }
+            }
+        })
+        .overlay(alignment: .top) {
+            if showHUD {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        metrics
+                        actions
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: 8) {
+                        metrics
+                        actions
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(8)
+                .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 20))
+                .padding(12)
+                .transition(.opacity)
+            }
+        }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .onAppear { if !engine.running { dismiss() } }
+        .onChange(of: engine.running) { if !$0 { dismiss() } }
+    }
+
+    private var metrics: some View {
+        let status = engine.status
+        return HStack(spacing: 12) {
+            Text(status.usbConnected && status.fps > 0
+                 ? "\(status.width)×\(status.height) · \(status.fps) FPS" : "等待画面")
+            Label("\(status.viewers)/\(engine.settings.maxViewers)", systemImage: "person.2.fill")
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.65)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.white.opacity(0.14), in: Capsule())
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            Button(action: engine.requestKeyframe) {
+                Label("刷新关键帧", systemImage: "arrow.clockwise")
+            }
+            .disabled(!engine.status.usbConnected)
+            Button { fillScreen.toggle() } label: {
+                Label(fillScreen ? "适应" : "铺满",
+                      systemImage: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            Button { dismiss() } label: {
+                Label("退出全屏", systemImage: "xmark")
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
     }
 }
