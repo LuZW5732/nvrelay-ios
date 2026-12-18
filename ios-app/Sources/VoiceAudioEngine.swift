@@ -14,8 +14,11 @@ final class VoiceAudioEngine: ObservableObject {
             update()
         }
     }
-    @Published var vadThresholdDB: Float = -42 {
+    @Published var vadThresholdDB: Float = -45 {
         didSet { UserDefaults.standard.set(vadThresholdDB, forKey: "VoiceVADThreshold"); update() }
+    }
+    @Published var vadHoldMs: Double = 550 {
+        didSet { UserDefaults.standard.set(vadHoldMs, forKey: "VoiceVADHoldMs"); update() }
     }
     @Published var inputGain: Float = 1 {
         didSet { UserDefaults.standard.set(inputGain, forKey: "VoiceInputGain"); update() }
@@ -45,13 +48,14 @@ final class VoiceAudioEngine: ObservableObject {
     init() {
         let defaults = UserDefaults.standard
         transmitMode = VoiceTransmitMode(rawValue: defaults.string(forKey: "VoiceTransmitMode") ?? "") ?? .vad
-        vadThresholdDB = min(-15, max(-60, defaults.object(forKey: "VoiceVADThreshold") as? Float ?? -42))
+        vadThresholdDB = min(-15, max(-65, defaults.object(forKey: "VoiceVADThreshold") as? Float ?? -45))
+        vadHoldMs = min(1200, max(200, defaults.object(forKey: "VoiceVADHoldMs") as? Double ?? 550))
         inputGain = min(2, max(0, defaults.object(forKey: "VoiceInputGain") as? Float ?? 1))
         outputGain = min(2, max(0, defaults.object(forKey: "VoiceOutputGain") as? Float ?? 1))
     }
 
     private func update() {
-        let controls = VoiceGraph.Controls(mode: transmitMode, threshold: vadThresholdDB,
+        let controls = VoiceGraph.Controls(mode: transmitMode, threshold: vadThresholdDB, vadHoldMs: vadHoldMs,
             inputGain: inputGain, outputGain: outputGain, inputMuted: inputMuted,
             outputMuted: outputMuted, pressed: pttActive, send: onEncodedOpus)
         audio.configure(controls)
@@ -179,12 +183,44 @@ final class VoiceAudioEngine: ObservableObject {
     }
 }
 
+// One 20 ms mono frame per call. Count captured samples so tap batching and
+// worker scheduling cannot shorten the release hold.
+private struct VoiceGate {
+    private var silenceSamples = 0
+    private var preRoll = [[Float]?](repeating: nil, count: 4)
+    private var next = 0
+
+    mutating func shouldSend(_ pcm: [Float], level: Float, speaking: Bool,
+                             threshold: Float, holdMs: Double) -> Bool {
+        if level >= (speaking ? threshold - 6 : threshold) {
+            silenceSamples = 0
+            return true
+        }
+        if speaking {
+            silenceSamples += pcm.count
+            if Double(silenceSamples) <= holdMs * 48 { return true }
+        }
+        // This frame was not sent. Keep it for the next onset.
+        preRoll[next] = pcm
+        next = (next + 1) % preRoll.count
+        return false
+    }
+
+    mutating func takePreRoll() -> [[Float]] {
+        let result = preRoll.indices.compactMap { preRoll[(next + $0) % preRoll.count] }
+        self = VoiceGate()
+        return result
+    }
+}
+
 // All graph mutations and converter calls are serialized. The input tap owns
 // only a framer and drops work instead of waiting for the worker or network.
 private final class VoiceGraph: @unchecked Sendable {
     struct Controls {
         let mode: VoiceTransmitMode
-        let threshold, inputGain, outputGain: Float
+        let threshold: Float
+        let vadHoldMs: Double
+        let inputGain, outputGain: Float
         let inputMuted, outputMuted, pressed: Bool
         let send: ((Data) -> Void)?
     }
@@ -197,10 +233,9 @@ private final class VoiceGraph: @unchecked Sendable {
         var sequence: UInt16?
         var scheduled = 0
 
-        init?(channels: Int, frames: Int) {
+        init?(codec: OpusCodec) {
             guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000,
-                                             channels: AVAudioChannelCount(channels)),
-                  let codec = OpusCodec(channels: channels, encoding: false, packetFrames: frames)
+                                             channels: AVAudioChannelCount(codec.channels))
             else { return nil }
             self.format = format
             self.codec = codec
@@ -217,16 +252,22 @@ private final class VoiceGraph: @unchecked Sendable {
     private var hasTap = false
     private var controls: Controls?
     private var speaking = false
+    private var gate = VoiceGate()
+    private var meterDB: Float = -120
     private var lastMeter = 0.0
     private var report: ((Float, Bool) -> Void)?
     private var log: ((String) -> Void)?
-    private var warned = false
+    private var warnedDecoder = false
 
     var running: Bool { queue.sync { graph?.isRunning == true } }
 
     func configure(_ next: Controls) {
         queue.sync {
-            if next.inputMuted || (next.mode == .ptt && !next.pressed) || next.send == nil { endSpeech() }
+            if controls?.mode != next.mode || next.inputMuted || next.send == nil ||
+                (next.mode == .ptt && !next.pressed) {
+                gate = VoiceGate()
+                endSpeech()
+            }
             controls = next
             graph?.mainMixerNode.outputVolume = next.outputMuted ? 0 : max(0, min(1, next.outputGain))
             if next.outputMuted {
@@ -240,7 +281,7 @@ private final class VoiceGraph: @unchecked Sendable {
         try queue.sync {
             self.report = report
             self.log = log
-            warned = false
+            warnedDecoder = false
             let engine = AVAudioEngine()
             graph = engine
             let mixer = engine.mainMixerNode
@@ -298,35 +339,72 @@ private final class VoiceGraph: @unchecked Sendable {
         guard speaking else { return }
         speaking = false
         controls?.send?(Data())
-        report?(-120, false)
+        lastMeter = ProcessInfo.processInfo.systemUptime
+        report?(meterDB, false)
     }
 
     private func capture(_ samples: [Float]) {
         guard let controls, let encoder else { return }
-        let pcm = samples.map { max(-1, min(1, $0 * max(0, controls.inputGain))) }
-        let power = pcm.reduce(Float.zero) { $0 + $1 * $1 } / Float(pcm.count)
-        let db = 10 * log10f(max(power, 1e-12))
-        let transmit: Bool
-        switch controls.mode {
-        case .vad: transmit = db >= controls.threshold
-        case .ptt: transmit = controls.pressed
-        case .open: transmit = true
+        var energy: Float = 0
+        var peak: Float = 0
+        let gain = max(0, controls.inputGain)
+        let pcm = samples.map { sample -> Float in
+            let value = max(-1, min(1, sample * gain))
+            energy += value * value
+            peak = max(peak, abs(value))
+            return value
         }
+        let rmsDB = 10 * log10f(max(energy / Float(pcm.count), 1e-12))
+        let peakDB = 20 * log10f(max(peak, 1e-6))
+        let level = 0.65 * rmsDB + 0.35 * peakDB
+        // Only the display is smoothed. Attack immediately on the triggering frame.
+        meterDB = max(level, meterDB + 0.10 * (level - meterDB))
         let wasSpeaking = speaking
-        if transmit, !controls.inputMuted, let send = controls.send {
-            if let packet = encoder.encode(pcm) {
-                send(packet)
-                speaking = true
-            } else {
+        defer {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastMeter >= 0.08 || (!wasSpeaking && speaking) {
+                report?(meterDB, speaking)
+                lastMeter = now
+            }
+        }
+        // configure() already closed speech and discarded pre-roll when disabled.
+        guard !controls.inputMuted, let send = controls.send else { return }
+        func transmit(_ frame: [Float]) -> Bool {
+            guard let packet = encoder.encode(frame) else {
                 endSpeech()
                 self.encoder = nil
                 log?("Opus 编码失败，已暂停发言")
+                return false
             }
-        } else { endSpeech() }
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastMeter >= 0.08 || wasSpeaking != speaking {
-            report?(db, speaking)
-            lastMeter = now
+            send(packet)
+            speaking = true
+            return true
+        }
+        switch controls.mode {
+        case .vad:
+            guard gate.shouldSend(pcm, level: level, speaking: speaking,
+                                  threshold: controls.threshold, holdMs: controls.vadHoldMs) else {
+                if speaking { endSpeech() }
+                return
+            }
+            if !speaking {
+                for frame in gate.takePreRoll() {
+                    guard transmit(frame) else { return }
+                }
+            }
+        case .ptt:
+            guard controls.pressed else { return }
+        case .open:
+            break
+        }
+        _ = transmit(pcm)
+    }
+
+    private func decoder(channels: Int, frames: Int) -> OpusCodec? {
+        OpusCodec(channels: channels, encoding: false, packetFrames: frames) { status in
+            guard !self.warnedDecoder else { return }
+            self.warnedDecoder = true
+            self.log?("设备无法创建 Opus 解码器 (OSStatus \(status))")
         }
     }
 
@@ -345,10 +423,8 @@ private final class VoiceGraph: @unchecked Sendable {
             if let old = speakers[clientID], old.codec.channels != channels { remove(clientID) }
             if speakers[clientID] == nil {
                 guard speakers.count < 64 else { return }
-                guard let speaker = Speaker(channels: channels, frames: frames) else {
-                    if !warned { log?("设备无法创建 Opus 解码器"); warned = true }
-                    return
-                }
+                guard let codec = decoder(channels: channels, frames: frames),
+                      let speaker = Speaker(codec: codec) else { return }
                 graph.attach(speaker.node)
                 graph.connect(speaker.node, to: graph.mainMixerNode, format: speaker.format)
                 speakers[clientID] = speaker
@@ -363,8 +439,8 @@ private final class VoiceGraph: @unchecked Sendable {
                 }
                 speaker.sequence = current
             }
-            if speaker.codec.packetFrames != frames {
-                guard let codec = OpusCodec(channels: channels, encoding: false, packetFrames: frames) else { return }
+            if !speaker.codec.accepts(frames: frames) {
+                guard let codec = decoder(channels: channels, frames: frames) else { return }
                 speaker.codec = codec
             }
             guard let samples = speaker.codec.decode(packet),
@@ -399,7 +475,10 @@ private final class VoiceGraph: @unchecked Sendable {
         queue.sync {
             timer?.cancel()
             timer = nil
+            gate = VoiceGate()
+            meterDB = -120
             endSpeech()
+            lastMeter = 0
             if hasTap { graph?.inputNode.removeTap(onBus: 0) }
             hasTap = false
             graph?.stop()

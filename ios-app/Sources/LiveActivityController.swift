@@ -54,7 +54,14 @@ final class LiveActivityController {
                                           pushType: nil)
             lastSent = state
         } catch {
-            log("实时活动启动失败 · 请检查小组件扩展和签名 · \(error.localizedDescription)")
+            let details = "\(error.localizedDescription) \(String(reflecting: error)) \((error as NSError).userInfo)"
+            if details.localizedCaseInsensitiveContains("NSSupportsLiveActivities") {
+                log("实时活动启动失败 · 侧载或重签名工具必须保留主应用和小组件 Info.plist 中的 "
+                    + "NSSupportsLiveActivities 键，以及内嵌的 PlugIns/TS6USBStreamWidget.appex · "
+                    + error.localizedDescription)
+            } else {
+                log("实时活动启动失败 · 请检查小组件扩展和签名 · \(error.localizedDescription)")
+            }
         }
     }
 

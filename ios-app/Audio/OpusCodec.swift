@@ -10,31 +10,57 @@ final class OpusCodec {
     private let converter: AudioConverterRef
     private let encoding: Bool
     let packetFrames: Int
+    private let opusFramesPerPacket: UInt32
+    private let usesInt16: Bool
 
-    init?(channels: Int, encoding: Bool, packetFrames: Int = OpusCodec.frames) {
-        guard (1...2).contains(channels), (120...5760).contains(packetFrames) else { return nil }
+    init?(channels: Int, encoding: Bool, packetFrames: Int = OpusCodec.frames,
+          onError: (OSStatus) -> Void = { _ in }) {
+        guard (1...2).contains(channels), (120...5760).contains(packetFrames) else {
+            onError(kAudio_ParamError)
+            return nil
+        }
         self.channels = channels
         self.encoding = encoding
         self.packetFrames = packetFrames
-        let stride = UInt32(channels * MemoryLayout<Float>.size)
-        let pcm = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: stride,
-            mFramesPerPacket: 1, mBytesPerFrame: stride, mChannelsPerFrame: UInt32(channels),
-            mBitsPerChannel: 32, mReserved: 0)
-        let opus = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatOpus, mFormatFlags: 0,
-            mBytesPerPacket: 0, mFramesPerPacket: UInt32(packetFrames), mBytesPerFrame: 0,
-            mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
-        var from = encoding ? pcm : opus
-        var to = encoding ? opus : pcm
-        var ref: AudioConverterRef?
-        guard AudioConverterNew(&from, &to, &ref) == noErr, let ref else { return nil }
-        converter = ref
-        if encoding {
-            var bitrate: UInt32 = channels == 1 ? 32_000 : 96_000
-            AudioConverterSetProperty(ref, kAudioConverterEncodeBitRate, 4, &bitrate)
+        var candidates: [UInt32] = encoding ? [UInt32(packetFrames)] : [0, UInt32(Self.frames)]
+        if !encoding && packetFrames != Self.frames { candidates.append(UInt32(packetFrames)) }
+        var lastStatus: OSStatus = kAudio_ParamError
+        for frames in candidates {
+            let opus = AudioStreamBasicDescription(
+                mSampleRate: 48_000, mFormatID: kAudioFormatOpus, mFormatFlags: 0,
+                mBytesPerPacket: 0, mFramesPerPacket: frames, mBytesPerFrame: 0,
+                mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
+            for int16 in (encoding ? [false] : [false, true]) {
+                let bits: UInt32 = int16 ? 16 : 32
+                let stride = UInt32(channels) * (bits / 8)
+                let flags = int16 ? (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked)
+                                  : kAudioFormatFlagsNativeFloatPacked
+                let pcm = AudioStreamBasicDescription(
+                    mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: flags,
+                    mBytesPerPacket: stride, mFramesPerPacket: 1, mBytesPerFrame: stride,
+                    mChannelsPerFrame: UInt32(channels), mBitsPerChannel: bits, mReserved: 0)
+                var from = encoding ? pcm : opus
+                var to = encoding ? opus : pcm
+                var ref: AudioConverterRef?
+                lastStatus = AudioConverterNew(&from, &to, &ref)
+                guard lastStatus == noErr, let ref else { continue }
+                converter = ref
+                opusFramesPerPacket = frames
+                usesInt16 = int16
+                if encoding {
+                    var bitrate: UInt32 = channels == 1 ? 32_000 : 96_000
+                    AudioConverterSetProperty(ref, kAudioConverterEncodeBitRate, 4, &bitrate)
+                }
+                return
+            }
         }
+        // Report this specific attempt without sharing mutable state between queues.
+        onError(lastStatus)
+        return nil
+    }
+
+    func accepts(frames: Int) -> Bool {
+        opusFramesPerPacket == 0 || packetFrames == frames
     }
 
     deinit { AudioConverterDispose(converter) }
@@ -58,17 +84,20 @@ final class OpusCodec {
         return noErr
     }
 
-    private func convert(_ source: UnsafeRawBufferPointer, into dest: UnsafeMutableRawBufferPointer) -> Int {
+    private func convert(_ source: UnsafeRawBufferPointer, into dest: UnsafeMutableRawBufferPointer,
+                         frames: Int) -> Int {
         let input = AudioBuffer(mNumberChannels: UInt32(channels), mDataByteSize: UInt32(source.count),
                                 mData: UnsafeMutableRawPointer(mutating: source.baseAddress))
         var output = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
             mNumberChannels: UInt32(channels), mDataByteSize: UInt32(dest.count), mData: dest.baseAddress))
-        var inputDesc = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0,
+        // The 960-frame fallback can also be selected for a non-20 ms packet.
+        let variableFrames = opusFramesPerPacket == UInt32(frames) ? 0 : UInt32(frames)
+        var inputDesc = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: variableFrames,
                                                      mDataByteSize: UInt32(source.count))
         var outputDesc = AudioStreamPacketDescription()
-        var count: UInt32 = encoding ? 1 : UInt32(packetFrames)
+        var count: UInt32 = encoding ? 1 : UInt32(frames)
         let result = withUnsafeMutablePointer(to: &inputDesc) { desc -> OSStatus in
-            var context = Input(buffer: input, packets: encoding ? UInt32(packetFrames) : 1,
+            var context = Input(buffer: input, packets: encoding ? UInt32(frames) : 1,
                                 description: encoding ? nil : desc)
             if encoding {
                 return AudioConverterFillComplexBuffer(converter, Self.supply, &context, &count, &output, &outputDesc)
@@ -87,7 +116,7 @@ final class OpusCodec {
         guard encoding, pcm.count == packetFrames * channels else { return nil }
         var packet = Data(count: 4096)
         let size = pcm.withUnsafeBytes { source in
-            packet.withUnsafeMutableBytes { convert(source, into: $0) }
+            packet.withUnsafeMutableBytes { convert(source, into: $0, frames: packetFrames) }
         }
         guard size > 0 else { return nil }
         packet.count = size
@@ -95,14 +124,20 @@ final class OpusCodec {
     }
 
     func decode(_ packet: Data) -> [Float]? {
-        guard !encoding, !packet.isEmpty, packet.count <= 8192 else { return nil }
-        var samples = [Float](repeating: 0, count: packetFrames * channels)
-        let size = packet.withUnsafeBytes { source in
-            samples.withUnsafeMutableBytes { convert(source, into: $0) }
+        guard !encoding, packet.count <= 8192, let frames = Self.duration(packet) else { return nil }
+        // A variable-duration converter may receive a longer packet than its first one.
+        func unpack<T: Numeric>(_ type: T.Type) -> [T]? {
+            var samples = [T](repeating: .zero, count: frames * channels)
+            let size = packet.withUnsafeBytes { source in
+                samples.withUnsafeMutableBytes { convert(source, into: $0, frames: frames) }
+            }
+            let stride = MemoryLayout<T>.stride
+            guard size > 0, size % (stride * channels) == 0 else { return nil }
+            samples.removeLast(samples.count - size / stride)
+            return samples
         }
-        guard size > 0 else { return nil }
-        samples.removeLast(samples.count - size / MemoryLayout<Float>.stride)
-        return samples
+        if usesInt16 { return unpack(Int16.self)?.map { Float($0) / 32768.0 } }
+        return unpack(Float.self)
     }
 
     // Opus TOC, RFC 6716 section 3.1. A remote packet can contain multiple frames.

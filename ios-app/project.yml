@@ -17,6 +17,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ts6usbstream.app
         INFOPLIST_FILE: Sources/Info.plist
+        INFOPLIST_KEY_NSSupportsLiveActivities: "YES"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CURRENT_PROJECT_VERSION: 1
@@ -84,6 +85,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ts6usbstream.app.widget
         INFOPLIST_FILE: WidgetExtension/Info.plist
+        INFOPLIST_KEY_NSSupportsLiveActivities: "YES"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CURRENT_PROJECT_VERSION: 1

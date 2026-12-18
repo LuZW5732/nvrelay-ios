@@ -113,11 +113,17 @@ private struct VoiceSettings: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("麦克风电平", value: voice.listenOnly ? "未采集" : "\(Int(voice.micLevelDB)) dB")
-                ProgressView(value: min(60, max(0, voice.micLevelDB + 60)), total: 60)
+                ProgressView(value: min(65, max(0, voice.micLevelDB + 65)), total: 65)
                     .tint(voice.transmitting ? .green : .teal)
-                LabeledContent("VAD 触发阈值", value: "\(Int(voice.vadThresholdDB)) dB")
-                Slider(value: $voice.vadThresholdDB, in: -60 ... -15, step: 1)
-                    .accessibilityLabel("语音激活阈值")
+                if voice.transmitMode == .vad {
+                    LabeledContent("VAD 触发阈值", value: "\(Int(voice.vadThresholdDB)) dB")
+                    Slider(value: $voice.vadThresholdDB, in: -65 ... -15, step: 1)
+                        .accessibilityLabel("语音激活阈值")
+                    LabeledContent("尾音保持时间 (防掐尾)", value: "\(Int(voice.vadHoldMs)) ms")
+                    Slider(value: $voice.vadHoldMs, in: 200 ... 1200, step: 50)
+                        .accessibilityLabel("尾音保持时间")
+                        .accessibilityValue("\(Int(voice.vadHoldMs)) 毫秒")
+                }
             }
             gain("输入增益", $voice.inputGain)
             gain("输出增益", $voice.outputGain)
