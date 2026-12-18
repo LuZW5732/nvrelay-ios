@@ -66,7 +66,7 @@ void Stream(const Options& o, Desktop& desktop, Connection* socket,
             std::atomic_bool& stopping, const LogSink& log, const StatsSink& stats) {
     if (stopping) return;
     TransportThreads control(socket);
-    Audio audio(o.audio, log);
+    Audio audio(o.audioMode, o.audioTarget, log);
     std::unique_ptr<Encoder> encoder;
     UINT sourceWidth = 0, sourceHeight = 0;
     StreamConfigPayload config{0,0,o.fps,o.kbps,audio.Rate()};

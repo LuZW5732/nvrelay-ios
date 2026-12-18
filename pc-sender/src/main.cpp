@@ -1,4 +1,5 @@
 #include "session.h"
+#include "audio_wasapi.h"
 #include <windows.h>
 #include <atomic>
 #include <iomanip>
@@ -21,8 +22,19 @@ int main(int argc, char** argv) {
         if (options.help) {
             std::cout << "ts6usb-sender [--usbmux | --tcp host:port] [--port 12345] [--udid serial]\n"
                 "  [--monitor 0] [--width 0] [--height 0] (0 = native) [--fps 60] [--bitrate 6000] (kbps)\n"
-                "  [--no-audio] [--strict-hw] [--list-devices | --dry-run seconds]\n"
+                "  [--audio-mode exclude|include|system|off] [--audio-app name_or_pid] [--no-audio]\n"
+                "  [--strict-hw] [--list-devices | --list-audio-apps | --dry-run seconds]\n"
+                "  Default: exclude TeamSpeak.exe. If absent, capture all system audio.\n"
+                "  --audio-mode include --audio-app cs2.exe   Capture only this process tree\n"
+                "  --no-audio  Same as --audio-mode off\n"
                 "  --strict-hw  Require hardware H.264 with D3D11 input (no CPU or software fallback)\n";
+            return 0;
+        }
+        if (options.listAudioApps) {
+            std::cout << "PID\tSession\tExecutable\tWindow\n";
+            for (const auto& app : ListAudioApps())
+                std::cout << app.pid << '\t' << (app.hasAudioSession ? "yes" : "-") << '\t'
+                          << app.exe << '\t' << app.title << '\n';
             return 0;
         }
         SetConsoleCtrlHandler(Stop, TRUE);

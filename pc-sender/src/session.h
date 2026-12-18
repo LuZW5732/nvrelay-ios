@@ -6,14 +6,19 @@
 #include <vector>
 
 namespace ts {
+enum class AudioMode : uint8_t { ExcludeApp, IncludeApp, SystemAll, Off };
+
 struct Options {
     std::string host, serial;
     uint16_t tcpPort = 0, port = 12345, width = 0, height = 0, fps = 60, kbps = 6000;
     unsigned monitor = 0, seconds = 0;
-    bool audio = true, list = false, help = false;
+    AudioMode audioMode = AudioMode::ExcludeApp;
+    std::string audioTarget = "TeamSpeak.exe";
+    bool list = false, listAudioApps = false, help = false;
     bool strictHardware = false;
 };
 Options ParseOptions(int argc, const char* const* argv);
+bool ValidAudioTarget(const std::string& target);
 
 struct MonitorInfo {
     unsigned index;

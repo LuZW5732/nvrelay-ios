@@ -1,4 +1,5 @@
 #include "encoder_mf.h"
+#include "audio_wasapi.h"
 #include "send_queue.h"
 #include "usbmux.h"
 #include <chrono>
@@ -23,11 +24,58 @@ template<class F> void Reject(F f, int line) {
 
 void OptionsParsing() {
     const char* args[] = {"sender", "--strict-hw", "--no-audio", "--fps", "120"};
-    EXPECT(!ParseOptions(1, args).strictHardware);
+    auto defaults = ParseOptions(1, args);
+    EXPECT(!defaults.strictHardware);
+    EXPECT(defaults.audioMode == AudioMode::ExcludeApp && defaults.audioTarget == "TeamSpeak.exe");
     auto o = ParseOptions(5, args);
-    EXPECT(o.strictHardware && !o.audio && o.fps == 120);
+    EXPECT(o.strictHardware && o.audioMode == AudioMode::Off && o.fps == 120);
     const char* invalid[] = {"sender", "--strict-hw=off"};
     REJECT(ParseOptions(2, invalid));
+
+    auto parse = [](std::initializer_list<const char*> argv) {
+        return ParseOptions(int(argv.size()), argv.begin());
+    };
+    o = parse({"sender", "--audio-mode", "include", "--audio-app", "cs2.exe"});
+    EXPECT(o.audioMode == AudioMode::IncludeApp && o.audioTarget == "cs2.exe");
+    o = parse({"sender", "--audio-app", "123456", "--audio-mode", "exclude"});
+    EXPECT(o.audioMode == AudioMode::ExcludeApp && o.audioTarget == "123456");
+    EXPECT(parse({"sender", "--audio-mode", "system"}).audioMode == AudioMode::SystemAll);
+    EXPECT(parse({"sender", "--audio-mode", "off"}).audioMode == AudioMode::Off);
+    EXPECT(parse({"sender", "--list-audio-apps"}).listAudioApps);
+    REJECT(parse({"sender", "--audio-mode", "all"}));
+    REJECT(parse({"sender", "--audio-mode"}));
+    REJECT(parse({"sender", "--audio-app"}));
+    REJECT(parse({"sender", "--audio-app", " "}));
+    REJECT(parse({"sender", "--audio-app", "0"}));
+    REJECT(parse({"sender", "--audio-app", "-1"}));
+    REJECT(parse({"sender", "--audio-app", "TeamSpeak.exe "}));
+    REJECT(parse({"sender", "--audio-app", "4294967296"}));
+    REJECT(parse({"sender", "--audio-app", "--no-audio"}));
+    REJECT(parse({"sender", "--list-audio-apps", "--dry-run", "1"}));
+    REJECT(parse({"sender", "--list-devices", "--list-audio-apps"}));
+}
+
+void AudioTargets() {
+    const AudioAppInfo apps[] = {
+        {42, "ts3client_win64.exe", "Voice", true},
+        {101, "mycs2.exe", "TeamSpeak", true},
+        {456, "CS2.exe", "Game", false},
+        {123456, "TeamSpeak.exe", "", false}
+    };
+    EXPECT(MatchAudioTarget("teamspeak.EXE", apps) == 123456);
+    EXPECT(MatchAudioTarget("TeamSpeak.exe", std::span(apps).first(3)) == 42);
+    EXPECT(MatchAudioTarget(R"(C:\Games\cs2.exe)", apps) == 456);
+    EXPECT(MatchAudioTarget("cs2", apps) == 456);
+    EXPECT(MatchAudioTarget("yCs", apps) == 101);
+    EXPECT(MatchAudioTarget("123456", apps) == 123456);
+    EXPECT(!MatchAudioTarget("2", apps));
+    EXPECT(!MatchAudioTarget("4294967338", apps));
+    EXPECT(!MatchAudioTarget("", apps));
+    EXPECT(!MatchAudioTarget("missing", apps));
+    EXPECT(!MatchAudioTarget("TeamSpeak.exe", {}));
+    Audio off(AudioMode::Off, "", [](const std::string&) {});
+    EXPECT(!off.Rate());
+    off.Poll([](View, uint32_t) { EXPECT(false); });
 }
 
 void QueueOrdering() {
@@ -207,6 +255,7 @@ int main() {
     int result = 0;
     try {
         OptionsParsing();
+        AudioTargets();
         QueueOrdering();
         VideoPressure();
         AudioPressure();

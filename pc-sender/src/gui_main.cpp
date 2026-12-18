@@ -1,4 +1,5 @@
 #include "session.h"
+#include "audio_wasapi.h"
 #include "usbmux.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -17,8 +18,9 @@ using std::to_wstring;
 
 enum Id {
     Transport = 100, Usb, Tcp, DeviceLabel, Devices, Scan, PortLabel, Port, HostLabel, Host,
-    Media, ScreenLabel, Screen, Refresh, SizeLabel, Resolution, FpsLabel, Fps, RateLabel, Rate, Sound,
-    StrictHardware, Start, Test, Tray, Status, State, Codec, Metrics, History, Clear, Log,
+    Media, ScreenLabel, Screen, Refresh, SizeLabel, Resolution, FpsLabel, Fps, RateLabel, Rate,
+    ModeLabel, SoundMode, StrictHardware, TargetLabel, SoundTarget, RefreshApps,
+    Start, Test, Tray, Status, State, Codec, Metrics, History, Clear, Log,
     ShowWindowItem, StopItem, ExitItem
 };
 constexpr UINT MessagesReady = WM_APP + 1, SessionDone = WM_APP + 2,
@@ -30,6 +32,9 @@ constexpr struct { const wchar_t* text; uint16_t width, height; } sizes[] = {
     {L"1280x720", 1280, 720}, {L"2560x1440", 2560, 1440}
 };
 constexpr uint16_t rates[] = {60, 30, 90, 120};
+constexpr const wchar_t* audioModes[] = {
+    L"排除指定应用 (防TS回声)", L"仅录制指定应用 (纯净游戏音)", L"全部系统声音", L"关闭音频"
+};
 
 wstring Wide(const std::string& value) {
     wstring result(value.size(), 0);
@@ -90,6 +95,7 @@ struct App {
     std::atomic_bool stop{}, cancelScan{};
     std::jthread worker, discovery;
     std::vector<Device> found;
+    std::vector<AudioAppInfo> audioApps;
     std::string scanError;
     std::mutex mutex;
     std::vector<std::string> pending;
@@ -129,6 +135,35 @@ struct App {
         SendMessageW(edit, EM_REPLACESEL, FALSE, LPARAM(line.c_str()));
         SendMessageW(edit, EM_SCROLLCARET, 0, 0);
     }
+    AudioMode Mode() const {
+        int index = Selection(SoundMode);
+        return unsigned(index) < std::size(audioModes) ? AudioMode(index) : AudioMode::Off;
+    }
+    bool Filtering() const {
+        return Mode() == AudioMode::ExcludeApp || Mode() == AudioMode::IncludeApp;
+    }
+    wstring Target() const {
+        // A selected row has a descriptive label. Persist only its executable
+        // so it still works after relaunch. Typed names and PIDs pass through.
+        const auto text = Text(SoundTarget);
+        const auto index = SendDlgItemMessageW(window, SoundTarget, CB_FINDSTRINGEXACT,
+                                              WPARAM(-1), LPARAM(text.c_str()));
+        if (size_t(index) < audioApps.size()) return Wide(audioApps[index].exe);
+        return text;
+    }
+    void RefreshAudioApps() {
+        const auto target = Target();
+        auto apps = ListAudioApps();
+        SendDlgItemMessageW(window, SoundTarget, CB_RESETCONTENT, 0, 0);
+        audioApps.clear();
+        for (auto& app : apps) {
+            wstring label = Wide(app.exe);
+            if (!app.title.empty()) label += L" - " + Wide(app.title);
+            if (app.hasAudioSession) label += L" (正在发声)";
+            if (Add(SoundTarget, label) >= 0) audioApps.push_back(std::move(app));
+        }
+        Text(SoundTarget, target);
+    }
     void Save() {
         bool ok = settings.Write(L"TCP", Checked(Tcp) ? L"1" : L"0");
         ok &= settings.Write(L"Host", Text(Host));
@@ -140,7 +175,8 @@ struct App {
         ok &= settings.Write(L"Bitrate", Text(Rate));
         ok &= settings.Write(L"StrictHardware", Checked(StrictHardware) ? L"1" : L"0");
 #ifdef TS6USB_HAVE_OPUS
-        ok &= settings.Write(L"Audio", Checked(Sound) ? L"1" : L"0");
+        ok &= settings.Write(L"AudioMode", to_wstring(int(Mode())));
+        ok &= settings.Write(L"AudioTarget", Target());
 #endif
         if (!ok) Append(L"无法保存设置，请检查应用数据目录的写入权限。");
     }
@@ -151,11 +187,13 @@ struct App {
             ShowWindow(Item(id), usb ? SW_SHOW : SW_HIDE);
         for (int id : {HostLabel, Host}) ShowWindow(Item(id), usb ? SW_HIDE : SW_SHOW);
         for (int id : {Usb, Tcp, Devices, Port, Host, Screen, Refresh, Resolution, Fps, Rate,
-                       Sound, StrictHardware, Test})
+                       SoundMode, StrictHardware, Test})
             EnableWindow(Item(id), idle);
 #ifndef TS6USB_HAVE_OPUS
-        EnableWindow(Item(Sound), FALSE);
+        EnableWindow(Item(SoundMode), FALSE);
 #endif
+        for (int id : {TargetLabel, SoundTarget, RefreshApps})
+            EnableWindow(Item(id), idle && Filtering());
         EnableWindow(Item(Scan), idle && !discovery.joinable());
         EnableWindow(Item(Start), idle || (!stop && !closing));
         Text(Start, idle ? L"开始推流" : stop ? L"正在停止…" : testing ? L"停止测速" : L"停止推流");
@@ -214,7 +252,10 @@ struct App {
         o.height = size.height;
         o.fps = rates[fps];
         o.kbps = Number(Text(Rate), "码率应为 1 至 65535 之间的整数。");
-        o.audio = Checked(Sound);
+        o.audioMode = Mode();
+        o.audioTarget = Utf8(Target());
+        if (Filtering() && !ValidAudioTarget(o.audioTarget))
+            throw std::invalid_argument("请输入应用程序名或进程 ID。");
         o.strictHardware = Checked(StrictHardware);
         if (dry) o.seconds = 5;
         else if (Checked(Tcp)) {
@@ -356,6 +397,7 @@ struct App {
             break;
         case Scan: Discover(); break;
         case Refresh: Screens(Selection(Screen)); break;
+        case RefreshApps: RefreshAudioApps(); break;
         case Start: if (worker.joinable()) Stop(); else Begin(false); break;
         case Test: Begin(true); break;
         case Tray: ToTray(); break;
@@ -431,18 +473,22 @@ struct App {
         place(Fps, w-313, 178, 78, 180);
         place(RateLabel, w-213, 179, 105);
         place(Rate, w-105, 178, 83);
-        place(Sound, 22, 215, w-308);
+        place(ModeLabel, 22, 216, 75);
+        place(SoundMode, 101, 215, w-393, 180);
         place(StrictHardware, w-276, 215, 254);
-        place(Start, 22, 254, 150, 38);
-        place(Test, 182, 254, 150, 38);
-        place(Tray, w-172, 254, 150, 38);
-        place(Status, 22, 314, 92);
-        place(State, 122, 314, w-144);
-        place(Codec, 22, 345, w-44);
-        place(Metrics, 22, 372, w-44);
-        place(History, 22, 413, 130);
-        place(Clear, w-117, 410, 95, 30);
-        place(Log, 22, 450, w-44, h-470);
+        place(TargetLabel, 22, 253, 75);
+        place(SoundTarget, 101, 252, w-227, 250);
+        place(RefreshApps, w-117, 250, 95, 30);
+        place(Start, 22, 292, 150, 38);
+        place(Test, 182, 292, 150, 38);
+        place(Tray, w-172, 292, 150, 38);
+        place(Status, 22, 346, 92);
+        place(State, 122, 346, w-144);
+        place(Codec, 22, 374, w-44);
+        place(Metrics, 22, 401, w-44);
+        place(History, 22, 437, 130);
+        place(Clear, w-117, 434, 95, 30);
+        place(Log, 22, 473, w-44, h-493);
     }
     void Init() {
         dpi = GetDpiForWindow(window);
@@ -496,15 +542,21 @@ struct App {
         Select(Fps, settings.Index(L"FPS", int(std::size(rates))));
         add(RateLabel, L"码率 (kbps)");
         edit(Rate, L"Bitrate", L"6000");
+        add(ModeLabel, L"音频模式");
+        combo(SoundMode);
+        for (auto label : audioModes) Add(SoundMode, label);
 #ifdef TS6USB_HAVE_OPUS
-        button(Sound, L"传输系统音频 (WASAPI Opus)", BS_AUTOCHECKBOX);
-        CheckDlgButton(window, Sound, settings.Read(L"Audio", L"1") == L"1" ? BST_CHECKED : BST_UNCHECKED);
+        const bool legacyOff = settings.Read(L"AudioMode").empty() && settings.Read(L"Audio") == L"0";
+        Select(SoundMode, legacyOff ? int(AudioMode::Off) : settings.Index(L"AudioMode", int(std::size(audioModes))));
 #else
-        button(Sound, L"传输系统音频 (当前版本未启用 Opus)", BS_AUTOCHECKBOX);
+        Select(SoundMode, int(AudioMode::Off));
 #endif
         button(StrictHardware, L"严格硬编模式 (禁止回退软编)", BS_AUTOCHECKBOX);
         CheckDlgButton(window, StrictHardware, settings.Read(L"StrictHardware", L"1") == L"1"
                        ? BST_CHECKED : BST_UNCHECKED);
+        add(TargetLabel, L"目标应用");
+        add(SoundTarget, L"", L"COMBOBOX", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL);
+        button(RefreshApps, L"刷新应用");
         button(Start, L"开始推流", BS_OWNERDRAW);
         button(Test, L"本地测速 (5秒)");
         button(Tray, L"最小化到托盘");
@@ -518,6 +570,12 @@ struct App {
             WS_EX_CLIENTEDGE);
         Fonts();
         Layout();
+#ifdef TS6USB_HAVE_OPUS
+        Text(SoundTarget, settings.Read(L"AudioTarget", Wide(Options{}.audioTarget).c_str()));
+        RefreshAudioApps();
+#else
+        Text(SoundTarget, L"当前版本未启用 Opus，无法录制音频");
+#endif
         Display({});
         Screens(settings.Index(L"Monitor", 65536));
         UpdateControls();
@@ -533,22 +591,28 @@ struct App {
             Init();
             return 0;
         case WM_SIZE:
-            if (wp != SIZE_MINIMIZED) Layout();
+            if (wp != SIZE_MINIMIZED && Item(Log)) {
+                const auto text = Text(SoundTarget);
+                Layout();
+                if (Text(SoundTarget) != text) Text(SoundTarget, text);
+            }
             return 0;
         case WM_GETMINMAXINFO: {
-            RECT bounds{0, 0, Px(650), Px(530)};
+            RECT bounds{0, 0, Px(650), Px(555)};
             AdjustWindowRectExForDpi(&bounds, DWORD(GetWindowLongW(window, GWL_STYLE)), FALSE, 0, dpi);
             reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize =
                 {bounds.right-bounds.left, bounds.bottom-bounds.top};
             return 0;
         }
         case WM_DPICHANGED: {
+            const auto text = Text(SoundTarget);
             dpi = HIWORD(wp);
             Fonts();
             auto& r = *reinterpret_cast<RECT*>(lp);
             SetWindowPos(window, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             Layout();
+            Text(SoundTarget, text);
             return 0;
         }
         case WM_DRAWITEM:
@@ -566,6 +630,7 @@ struct App {
         }
         case WM_COMMAND:
             if (HIWORD(wp) == BN_CLICKED) Command(LOWORD(wp));
+            if (LOWORD(wp) == SoundMode && HIWORD(wp) == CBN_SELCHANGE) UpdateControls();
             return 0;
         case TrayEvent:
             if (lp == WM_LBUTTONDBLCLK) Restore();
@@ -649,7 +714,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!RegisterClassW(&wc)) return 1;
     App app;
     app.dpi = GetDpiForSystem();
-    RECT bounds{0, 0, app.Px(700), app.Px(610)};
+    RECT bounds{0, 0, app.Px(700), app.Px(635)};
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&bounds, style, FALSE, 0, app.dpi);
     RECT work{};
