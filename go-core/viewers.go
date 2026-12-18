@@ -232,6 +232,12 @@ func (e *Engine) openViewer(ctx context.Context, r *session, req *stream.JoinReq
 		return nil, err
 	}
 	link := newMediaLink(pc)
+	viewerID := req.Viewer().ClientID
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		if e.delegate != nil {
+			e.delegate.OnLog("info", fmt.Sprintf("viewer %d ICE %s", viewerID, state.String()))
+		}
+	})
 	var audio *webrtc.TrackLocalStaticSample
 	if hasAudio {
 		audio = e.audio

@@ -21,22 +21,81 @@ type mediaNetwork struct {
 	mux      ice.UDPMux
 }
 
-func openMediaNetwork(udpPort int, advertiseIP string, iceURLs []string) (*mediaNetwork, error) {
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: udpPort})
-	if err != nil {
-		return nil, err
+func (n *mediaNetwork) Close() error {
+	if n == nil || n.mux == nil {
+		return nil
 	}
-	n := &mediaNetwork{mux: webrtc.NewICEUDPMux(nil, socket)}
-	n.settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	n.settings.SetICEUDPMux(n.mux)
+	return n.mux.Close()
+}
+
+var defaultICEURLs = []string{
+	"stun:stun.miwifi.com:3478",
+	"stun:stun.qq.com:3478",
+	"stun:turn.teamspeak.com:3478",
+	"stun:stun.l.google.com:19302",
+}
+
+// parseICEServers parses STUN URLs and optional credentialed TURN URLs such as
+// "turn:user:pass@host:3478" or "turns:user:pass@host:5349?transport=tcp".
+func parseICEServers(urls []string) []webrtc.ICEServer {
+	var servers []webrtc.ICEServer
+	var plain []string
+	for _, raw := range urls {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		scheme, rest, ok := strings.Cut(raw, ":")
+		if ok && (strings.EqualFold(scheme, "turn") || strings.EqualFold(scheme, "turns")) {
+			if at := strings.IndexByte(rest, '@'); at > 0 {
+				creds := rest[:at]
+				hostPart := rest[at+1:]
+				user, pass, _ := strings.Cut(creds, ":")
+				servers = append(servers, webrtc.ICEServer{
+					URLs:           []string{strings.ToLower(scheme) + ":" + hostPart},
+					Username:       user,
+					Credential:     pass,
+					CredentialType: webrtc.ICECredentialTypePassword,
+				})
+				continue
+			}
+		}
+		plain = append(plain, raw)
+	}
+	if len(plain) > 0 {
+		servers = append([]webrtc.ICEServer{{URLs: plain}}, servers...)
+	}
+	return servers
+}
+
+func openMediaNetwork(udpPort int, advertiseIP string, iceURLs []string) (*mediaNetwork, error) {
+	n := &mediaNetwork{}
 	n.settings.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
-	if advertiseIP != "" {
-		n.settings.SetNAT1To1IPs([]string{advertiseIP}, webrtc.ICECandidateTypeHost)
+	if udpPort > 0 || advertiseIP != "" {
+		// Fixed-port / static-IP server mode: single IPv4 UDP mux.
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: udpPort})
+		if err != nil {
+			return nil, err
+		}
+		n.mux = webrtc.NewICEUDPMux(nil, socket)
+		n.settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		n.settings.SetICEUDPMux(n.mux)
+		if advertiseIP != "" {
+			n.settings.SetNAT1To1IPs([]string{advertiseIP}, webrtc.ICECandidateTypeHost)
+		}
+	} else {
+		// Mobile / NAT client mode: avoid ICEUDPMux (which splits STUN reflexive
+		// ports from the mux port in Pion) and enable IPv4 + IPv6 dual-stack so
+		// external viewers can connect directly over public IPv6 or STUN/TURN.
+		n.settings.SetNetworkTypes([]webrtc.NetworkType{
+			webrtc.NetworkTypeUDP4,
+			webrtc.NetworkTypeUDP6,
+		})
 	}
 	if len(iceURLs) == 0 {
-		iceURLs = []string{"stun:turn.teamspeak.com:3478", "stun:stun.l.google.com:19302"}
+		iceURLs = defaultICEURLs
 	}
-	n.config.ICEServers = []webrtc.ICEServer{{URLs: iceURLs}}
+	n.config.ICEServers = parseICEServers(iceURLs)
 	return n, nil
 }
 

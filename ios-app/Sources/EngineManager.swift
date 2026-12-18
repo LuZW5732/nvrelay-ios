@@ -14,7 +14,7 @@ struct EngineSettings {
     var serverPassword = ""
     var defaultChannel = ""
     var streamName = "PC 屏幕"
-    var stunURLs = "stun:turn.teamspeak.com:3478,stun:stun.l.google.com:19302"
+    var stunURLs = "stun:stun.miwifi.com:3478,stun:stun.qq.com:3478,stun:turn.teamspeak.com:3478,stun:stun.l.google.com:19302"
     var maxViewers = 4
     var listenAddr = "127.0.0.1:12345"
     var devicePort = 12346

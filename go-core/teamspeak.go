@@ -194,7 +194,7 @@ func (r *session) disconnect() {
 		cancel()
 	}
 	if r.network != nil {
-		_ = r.network.mux.Close()
+		_ = r.network.Close()
 	}
 }
 

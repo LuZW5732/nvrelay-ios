@@ -33,20 +33,34 @@ func localPeer(t *testing.T) *webrtc.PeerConnection {
 }
 
 func TestMediaNetwork(t *testing.T) {
+	// Default mobile/NAT mode: no ICEUDPMux, dual-stack UDP4+UDP6, default STUNs.
 	n, err := openMediaNetwork(0, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.mux.Close()
-	if !slices.Equal(n.config.ICEServers[0].URLs, []string{"stun:turn.teamspeak.com:3478", "stun:stun.l.google.com:19302"}) {
-		t.Fatal(n.config.ICEServers)
+	defer n.Close()
+	if n.mux != nil {
+		t.Fatal("expected nil mux in default NAT client mode")
 	}
-	addrs := n.mux.GetListenAddresses()
-	if len(addrs) == 0 || addrs[0].(*net.UDPAddr).Port == 0 {
-		t.Fatal("missing ephemeral UDP binding")
+	if !slices.Equal(n.config.ICEServers[0].URLs, defaultICEURLs) {
+		t.Fatal(n.config.ICEServers)
 	}
 	if _, err := newMediaAPI(n.settings); err != nil {
 		t.Fatal(err)
+	}
+
+	// Explicit advertiseIP mode: uses ICEUDPMux.
+	srv, err := openMediaNetwork(0, "1.2.3.4", []string{"stun:stun.qq.com:3478", "turn:alice:secret@turn.example.com:3478"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if srv.mux == nil || len(srv.mux.GetListenAddresses()) == 0 {
+		t.Fatal("missing UDP mux binding for advertiseIP mode")
+	}
+	if len(srv.config.ICEServers) != 2 || srv.config.ICEServers[1].Username != "alice" || srv.config.ICEServers[1].Credential != "secret" ||
+		!slices.Equal(srv.config.ICEServers[1].URLs, []string{"turn:turn.example.com:3478"}) {
+		t.Fatalf("unexpected parsed ICE servers: %+v", srv.config.ICEServers)
 	}
 }
 
