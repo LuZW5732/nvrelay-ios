@@ -46,8 +46,10 @@ func opus() webrtc.RTPCodecCapability {
 }
 
 func h264() webrtc.RTPCodecCapability {
+	// Native TS6 desktop clients reject 42e01f ("Trying to create decoder for unsupported format")
+	// and expect High profile-level-id=640c1f (which decodes Baseline/Main/High H.264 bitstreams).
 	return webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
-		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
 		RTCPFeedback: []webrtc.RTCPFeedback{
 			{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"},
 			{Type: "goog-remb"}, {Type: "transport-cc"},

@@ -71,7 +71,7 @@ func TestOfferAudioFirst(t *testing.T) {
 		if a < 0 || v <= a {
 			t.Fatalf("audio=%v: %s", withAudio, sdp)
 		}
-		for _, line := range []string{"a=rtpmap:111 opus/48000/2", "a=rtpmap:96 H264/90000", "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		for _, line := range []string{"a=rtpmap:111 opus/48000/2", "a=rtpmap:96 H264/90000", "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
 			"a=rtcp-fb:96 nack", "a=rtcp-fb:96 nack pli", "a=rtcp-fb:96 ccm fir", "a=rtcp-fb:96 goog-remb", "a=rtcp-fb:96 transport-cc"} {
 			if !strings.Contains(sdp, line+"\r\n") {
 				t.Fatalf("missing %q: %s", line, sdp)
