@@ -26,6 +26,8 @@
     <array>
         <string>audio</string>
     </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于在 TeamSpeak 6 语音频道中发言</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过本地 TCP 接收电脑画面和声音，并通过 STUN 和 WebRTC 与 TeamSpeak 观众建立连接。</string>
     <key>UIApplicationSupportsIndirectInputEvents</key>

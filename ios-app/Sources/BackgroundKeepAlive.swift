@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 // This render block runs on the audio thread. Never capture main-actor state here.
-private let renderSilence: AVAudioSourceNodeRenderBlock = { silence, _, _, output in
+let renderSilence: AVAudioSourceNodeRenderBlock = { silence, _, _, output in
     for buffer in UnsafeMutableAudioBufferListPointer(output) {
         if let data = buffer.mData {
             memset(data, 0, Int(buffer.mDataByteSize))

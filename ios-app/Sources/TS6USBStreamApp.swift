@@ -5,6 +5,7 @@ import SwiftUI
 #endif
 
 @main
+@MainActor
 struct TS6USBStreamApp: App {
     @StateObject private var engine = EngineManager()
 

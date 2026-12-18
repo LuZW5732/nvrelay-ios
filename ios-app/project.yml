@@ -12,6 +12,7 @@ targets:
         excludes:
           - Info.plist
       - path: Shared
+      - path: Audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ts6usbstream.app
@@ -25,6 +26,10 @@ targets:
     dependencies:
       - target: TS6USBStreamWidget
         embed: true
+      - target: TS6USBStreamBroadcast
+        embed: true
+      - sdk: ReplayKit.framework
+      - sdk: AudioToolbox.framework
       - sdk: ActivityKit.framework
       - framework: Frameworks/Ts6usbcore.xcframework
         embed: false
@@ -38,6 +43,34 @@ targets:
       - sdk: libz.tbd
     scheme:
       gatherCoverageData: false
+  TS6USBStreamBroadcast:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.2"
+    sources:
+      - path: BroadcastExtension
+        excludes:
+          - Info.plist
+      - path: Audio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ts6usbstream.app.broadcast
+        INFOPLIST_FILE: BroadcastExtension/Info.plist
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: "1.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        GENERATE_INFOPLIST_FILE: "NO"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SKIP_INSTALL: "YES"
+    dependencies:
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: AudioToolbox.framework
+      - sdk: Network.framework
+      - sdk: Foundation.framework
   TS6USBStreamWidget:
     type: app-extension
     platform: iOS
