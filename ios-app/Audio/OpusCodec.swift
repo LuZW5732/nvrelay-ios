@@ -1,4 +1,5 @@
 import AudioToolbox
+import CoreAudio
 import Foundation
 
 // Owned by one serial queue. Both targets use interleaved Float32 at 48 kHz.
