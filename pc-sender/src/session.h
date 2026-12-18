@@ -11,7 +11,9 @@ struct Options {
     uint16_t tcpPort = 0, port = 12345, width = 0, height = 0, fps = 60, kbps = 6000;
     unsigned monitor = 0, seconds = 0;
     bool audio = true, list = false, help = false;
+    bool strictHardware = false;
 };
+Options ParseOptions(int argc, const char* const* argv);
 
 struct MonitorInfo {
     unsigned index;
@@ -28,11 +30,13 @@ struct LiveStats {
     double fps{}, kbps{};
     uint64_t idr{}, opus{};
     bool connected{};
+    uint64_t droppedVideo{}, droppedAudio{};
 };
 using LogSink = std::function<void(const std::string&)>;
 using StatsSink = std::function<void(const LiveStats&)>;
 
 // Synchronous. Callbacks run on this thread, text is UTF-8, errors throw.
-// State changes have no encoder. Periodic samples use per-interval counters.
+// State changes have no encoder. Periodic samples report encoded output
+// and queue drops separately, both per interval.
 void RunSession(const Options& opt, std::atomic_bool& stopFlag, LogSink onLog, StatsSink onStats);
 } // namespace ts

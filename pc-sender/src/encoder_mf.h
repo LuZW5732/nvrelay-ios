@@ -16,12 +16,13 @@ public:
     void SequenceHeader(View bytes);
     AccessUnit Normalize(View bytes);
 };
-using VideoSink = std::function<void(const AccessUnit&, uint32_t)>;
+using VideoSink = std::function<void(AccessUnit&&, uint32_t)>;
 class Encoder {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    Encoder(ID3D11Device*, UINT sourceWidth, UINT sourceHeight, StreamConfigPayload, VideoSink, const LogSink& log);
+    Encoder(ID3D11Device*, UINT sourceWidth, UINT sourceHeight, StreamConfigPayload,
+            bool strictHardware, VideoSink, const LogSink& log);
     ~Encoder();
     std::string Name() const;
     void ForceKeyframe();

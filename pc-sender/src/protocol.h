@@ -22,6 +22,7 @@ struct Header {
     uint32_t timestamp_us, payload_len;
     bool operator==(const Header&) const = default;
 };
+struct Frame { Header header; Bytes payload; };
 struct StreamConfigPayload {
     uint16_t width, height, fps, video_bitrate_kbps;
     uint32_t audio_sample_rate;

@@ -1,5 +1,8 @@
 #include "encoder_mf.h"
+#include "send_queue.h"
 #include "usbmux.h"
+#include <chrono>
+#include <future>
 #include <iostream>
 #include <string>
 
@@ -17,6 +20,103 @@ template<class F> void Reject(F f, int line) {
     Require(false, line);
 }
 #define REJECT(...) Reject([&]{ __VA_ARGS__; }, __LINE__)
+
+void OptionsParsing() {
+    const char* args[] = {"sender", "--strict-hw", "--no-audio", "--fps", "120"};
+    EXPECT(!ParseOptions(1, args).strictHardware);
+    auto o = ParseOptions(5, args);
+    EXPECT(o.strictHardware && !o.audio && o.fps == 120);
+    const char* invalid[] = {"sender", "--strict-hw=off"};
+    REJECT(ParseOptions(2, invalid));
+}
+
+void QueueOrdering() {
+    SendQueue q;
+    EXPECT(q.Push(STREAM_CONFIG, 0, 1, Bytes(12)).accepted);
+    EXPECT(q.Push(VIDEO_H264, FLAG_KEYFRAME, 2, {42}).accepted);
+    EXPECT(q.Push(AUDIO_OPUS, 0, 3, {17}).accepted);
+    EXPECT(q.Push(VIDEO_H264, 0, 4).accepted);
+    q.Push(PING, 0, 5);
+    q.Push(PING, 0, 6);
+    EXPECT(q.WaitPop()->header == Header{STREAM_CONFIG, 0, 1, 12});
+    EXPECT(q.WaitPop()->header == Header{PING, 0, 6, 0});
+    auto key = q.WaitPop();
+    EXPECT(key && key->header == Header{VIDEO_H264, FLAG_KEYFRAME, 2, 1} && key->payload == Bytes{42});
+    EXPECT(q.WaitPop()->header == Header{AUDIO_OPUS, 0, 3, 1});
+    EXPECT(q.WaitPop()->header == Header{VIDEO_H264, 0, 4, 0});
+
+    q.Push(VIDEO_H264, 0, 7);
+    q.Push(AUDIO_OPUS, 0, 8);
+    q.Push(STREAM_CONFIG, 0, 9, Bytes(12));
+    q.Push(STREAM_CONFIG, 0, 10, Bytes(12));
+    EXPECT(!q.Push(VIDEO_H264, 0, 11).accepted);
+    EXPECT(q.Push(VIDEO_H264, FLAG_KEYFRAME, 12).accepted);
+    EXPECT(q.WaitPop()->header.timestamp_us == 10);
+    EXPECT(q.WaitPop()->header.timestamp_us == 12);
+    auto drops = q.TakeDrops();
+    EXPECT(drops.droppedVideo == 2 && drops.droppedAudio == 1);
+    REJECT(q.Push(FORCE_IDR, 0, 13));
+}
+
+void VideoPressure() {
+    SendQueue q;
+    q.Push(VIDEO_H264, FLAG_KEYFRAME, 0);
+    q.Push(AUDIO_OPUS, 0, 1);
+    for (unsigned i = 1; i < SendQueue::MaxVideo; ++i)
+        EXPECT(q.Push(VIDEO_H264, 0, i).accepted);
+    auto overflow = q.Push(VIDEO_H264, 0, 100);
+    EXPECT(!overflow.accepted && overflow.needKeyframe);
+    // Async MFT output can still contain deltas after the request.
+    auto stale = q.Push(VIDEO_H264, 0, 101);
+    EXPECT(!stale.accepted && !stale.needKeyframe);
+    EXPECT(q.Push(VIDEO_H264, FLAG_KEYFRAME, 102).accepted);
+    EXPECT(q.Push(VIDEO_H264, 0, 103).accepted);
+    EXPECT(q.WaitPop()->header.type == AUDIO_OPUS);
+    EXPECT(q.WaitPop()->header == Header{VIDEO_H264, FLAG_KEYFRAME, 102, 0});
+    EXPECT(q.WaitPop()->header.timestamp_us == 103);
+    auto drops = q.TakeDrops();
+    EXPECT(drops.droppedVideo == SendQueue::MaxVideo + 2 && !drops.droppedAudio);
+    EXPECT(!q.TakeDrops().droppedVideo);
+
+    for (unsigned i = 0; i < SendQueue::MaxVideo; ++i) q.Push(VIDEO_H264, 0, i);
+    EXPECT(q.Push(VIDEO_H264, FLAG_KEYFRAME, 104).accepted);
+    EXPECT(q.WaitPop()->header.timestamp_us == 104);
+    EXPECT(q.TakeDrops().droppedVideo == SendQueue::MaxVideo);
+}
+
+void AudioPressure() {
+    SendQueue q;
+    q.Push(VIDEO_H264, FLAG_KEYFRAME, 0);
+    for (unsigned i = 1; i <= SendQueue::MaxAudio + 2; ++i)
+        EXPECT(q.Push(AUDIO_OPUS, 0, i).accepted);
+    auto drops = q.TakeDrops();
+    EXPECT(!drops.droppedVideo && drops.droppedAudio == 2);
+    EXPECT(q.WaitPop()->header.type == VIDEO_H264);
+    for (unsigned i = 3; i <= SendQueue::MaxAudio + 2; ++i)
+        EXPECT(q.WaitPop()->header == Header{AUDIO_OPUS, 0, i, 0});
+    EXPECT(!q.TakeDrops().droppedAudio);
+}
+
+void QueueShutdown() {
+    using namespace std::chrono_literals;
+    SendQueue q;
+    std::promise<void> started;
+    auto writer = std::async(std::launch::async, [&] {
+        started.set_value();
+        return q.WaitPop();
+    });
+    started.get_future().wait();
+    auto waiting = writer.wait_for(10ms);
+    q.Stop();
+    EXPECT(waiting == std::future_status::timeout);
+    EXPECT(writer.wait_for(1s) == std::future_status::ready);
+    EXPECT(!writer.get());
+    EXPECT(!q.Push(PING, 0, 0).accepted);
+    SendQueue pending;
+    pending.Push(PING, 0, 0);
+    pending.Stop();
+    EXPECT(!pending.WaitPop());
+}
 
 void Protocol() {
     Header h{VIDEO_H264, 1, 0x89abcdef, 0x123456};
@@ -106,6 +206,11 @@ int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
     int result = 0;
     try {
+        OptionsParsing();
+        QueueOrdering();
+        VideoPressure();
+        AudioPressure();
+        QueueShutdown();
         Protocol();
         Video();
         Mux();

@@ -6,6 +6,8 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <algorithm>
+#include <array>
+#include <utility>
 #include <vector>
 
 namespace ts {
@@ -99,6 +101,20 @@ struct Locked {
 } // namespace
 
 struct Encoder::Impl {
+    static constexpr UINT PoolSize = 12;
+    // Each view keeps its texture alive. Cache no samples, so the allocator
+    // can recycle them as soon as the transform releases its references.
+    struct Views {
+        ID3D11Texture2D* source{};
+        ComPtr<ID3D11VideoProcessorInputView> input;
+        struct Output {
+            ID3D11Texture2D* texture{};
+            UINT slice{};
+            ComPtr<ID3D11VideoProcessorOutputView> view;
+        };
+        std::array<Output, PoolSize> outputs{};
+        UINT next{};
+    } views;
     StreamConfigPayload config{};
     VideoSink sink;
     LogSink log;
@@ -117,7 +133,8 @@ struct Encoder::Impl {
     ComPtr<IMFMediaEventGenerator> events;
     MFT_OUTPUT_STREAM_INFO outputInfo{};
     DWORD inputId{}, outputId{};
-    bool hardware = true, useD3D = false, started = false, force = false;
+    bool strictHardware = false, hardware = true, useD3D = false, retryCpu = false;
+    bool started = false, force = false;
     unsigned credits = 0;
     uint32_t previous{};
     LONGLONG pts = 0;
@@ -132,11 +149,13 @@ struct Encoder::Impl {
         events.Reset();
         codec.Reset();
         mft.Reset();
+        views = {};
         allocator.Reset();
         credits = 0;
         sets = {};
     }
     void SetupGpu(ID3D11Device* device, UINT w, UINT h) {
+        views = {};
         HR(device->QueryInterface(IID_PPV_ARGS(&video)));
         ComPtr<ID3D11DeviceContext> immediate;
         device->GetImmediateContext(&immediate);
@@ -181,7 +200,37 @@ struct Encoder::Impl {
         HR(attrs->SetUINT32(MF_SA_D3D11_BINDFLAGS, bind));
         if (shared) HR(attrs->SetUINT32(MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE));
         HR(attrs->SetUINT32(MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT));
-        HR(allocator->InitializeSampleAllocatorEx(3, 12, attrs.Get(), input));
+        HR(allocator->InitializeSampleAllocatorEx(3, PoolSize, attrs.Get(), input));
+    }
+    ID3D11VideoProcessorInputView* InputView(ID3D11Texture2D* bgra) {
+        // Desktop::Capture reuses a single snapshot until duplication is lost.
+        if (views.source != bgra) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ComPtr<ID3D11VideoProcessorInputView> input;
+            HR(video->CreateVideoProcessorInputView(bgra, enumerator.Get(), &desc, &input));
+            views.input = std::move(input);
+            views.source = bgra;
+        }
+        return views.input.Get();
+    }
+    ID3D11VideoProcessorOutputView* OutputView(ID3D11Texture2D* nv12, UINT slice) {
+        for (const auto& entry : views.outputs)
+            if (entry.texture == nv12 && entry.slice == slice) return entry.view.Get();
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
+        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        D3D11_TEXTURE2D_DESC desc{};
+        nv12->GetDesc(&desc);
+        if (desc.ArraySize > 1) {
+            out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+            out.Texture2DArray = {0, slice, 1};
+        }
+        ComPtr<ID3D11VideoProcessorOutputView> output;
+        HR(video->CreateVideoProcessorOutputView(nv12, enumerator.Get(), &out, &output));
+        auto& entry = views.outputs[views.next];
+        views.next = (views.next + 1) % PoolSize;
+        entry = {nv12, slice, std::move(output)};
+        return entry.view.Get();
     }
     ComPtr<IMFSample> Convert(ID3D11Texture2D* bgra) {
         ComPtr<IMFSample> sample;
@@ -196,24 +245,10 @@ struct Encoder::Impl {
         HR(surface->GetResource(IID_PPV_ARGS(&nv12)));
         UINT slice{};
         HR(surface->GetSubresourceIndex(&slice));
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
-        in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ComPtr<ID3D11VideoProcessorInputView> input;
-        HR(video->CreateVideoProcessorInputView(bgra, enumerator.Get(), &in, &input));
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out{};
-        out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        D3D11_TEXTURE2D_DESC desc{};
-        nv12->GetDesc(&desc);
-        if (desc.ArraySize > 1) {
-            out.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-            out.Texture2DArray = {0, slice, 1};
-        }
-        ComPtr<ID3D11VideoProcessorOutputView> output;
-        HR(video->CreateVideoProcessorOutputView(nv12.Get(), enumerator.Get(), &out, &output));
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = input.Get();
-        HR(context->VideoProcessorBlt(processor.Get(), output.Get(), 0, 1, &stream));
+        stream.pInputSurface = InputView(bgra);
+        HR(context->VideoProcessorBlt(processor.Get(), OutputView(nv12.Get(), slice), 0, 1, &stream));
         DWORD size = config.width * config.height * 3u / 2;
         HR(buffer->SetCurrentLength(size));
         if (useD3D) return sample;
@@ -246,6 +281,8 @@ struct Encoder::Impl {
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             useD3D = allowD3D && MFGetAttributeUINT32(attrs.Get(), MF_SA_D3D11_AWARE, FALSE);
         }
+        if (strictHardware && (!hardware || !useD3D))
+            throw std::runtime_error("Strict hardware mode requires a D3D11-aware hardware MFT");
         if (useD3D) HR(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
                                            reinterpret_cast<ULONG_PTR>(manager.Get())));
         inputId = outputId = 0;
@@ -284,18 +321,22 @@ struct Encoder::Impl {
         }
         SelectEncoder();
     }
-    // Retry a D3D-aware MFT once without a device manager. All other failures
+    // Outside strict mode, retry D3D once without a manager. All other failures
     // advance the list. Never switch bitstreams after the first decodable IDR.
     void Reject(const std::exception& error) {
         const char* mode = !mft ? "" : (useD3D ? " (D3D11)" : " (system NV12)");
         log(name + mode + " rejected: " + error.what());
+        retryCpu = useD3D && !strictHardware;
         Close();
-        if (!useD3D) ++current;
+        if (!retryCpu) ++current;
         force = true;
     }
     void SelectEncoder() {
         for (;;) {
             if (current == candidates.size()) {
+                if (strictHardware)
+                    throw std::runtime_error("Strict hardware mode: no usable hardware H.264 MFT with D3D11 input. "
+                                             "Refusing CPU NV12 readback and software encoding fallback.");
                 if (!hardware) throw std::runtime_error("No usable H.264 MFT for this monitor and format");
                 log("No usable hardware H.264 MFT. Falling back to software (NV12 readback).");
                 hardware = false;
@@ -311,7 +352,7 @@ struct Encoder::Impl {
             WideCharToMultiByte(CP_UTF8, 0, friendly, -1, utf8, sizeof utf8, nullptr, nullptr);
             name = std::string(hardware ? "Hardware: " : "Software: ") + utf8;
             try {
-                Configure(a, hardware && !useD3D);
+                Configure(a, hardware && !retryCpu);
                 log(name + (events ? " (async, " : " (sync, ") + (useD3D ? "D3D11)" : "system NV12)"));
                 return;
             } catch (const std::exception& e) {
@@ -367,7 +408,7 @@ struct Encoder::Impl {
         sample->GetSampleTime(&time);
         if (!au.data.empty() && (started || au.idr)) {
             started = true;
-            sink(au, uint32_t(time / 10));
+            sink(std::move(au), uint32_t(time / 10));
         }
         return true;
     }
@@ -428,10 +469,12 @@ struct Encoder::Impl {
     }
 };
 
-Encoder::Encoder(ID3D11Device* device, UINT w, UINT h, StreamConfigPayload c, VideoSink sink, const LogSink& log)
+Encoder::Encoder(ID3D11Device* device, UINT w, UINT h, StreamConfigPayload c,
+                 bool strictHardware, VideoSink sink, const LogSink& log)
     : impl_(std::make_unique<Impl>()) {
     impl_->log = log;
     impl_->config = c;
+    impl_->strictHardware = strictHardware;
     impl_->sink = std::move(sink);
     impl_->Open(device, w, h);
 }

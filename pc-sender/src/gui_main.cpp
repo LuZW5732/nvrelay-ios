@@ -18,7 +18,7 @@ using std::to_wstring;
 enum Id {
     Transport = 100, Usb, Tcp, DeviceLabel, Devices, Scan, PortLabel, Port, HostLabel, Host,
     Media, ScreenLabel, Screen, Refresh, SizeLabel, Resolution, FpsLabel, Fps, RateLabel, Rate, Sound,
-    Start, Test, Tray, Status, State, Codec, Metrics, History, Clear, Log,
+    StrictHardware, Start, Test, Tray, Status, State, Codec, Metrics, History, Clear, Log,
     ShowWindowItem, StopItem, ExitItem
 };
 constexpr UINT MessagesReady = WM_APP + 1, SessionDone = WM_APP + 2,
@@ -138,6 +138,7 @@ struct App {
         ok &= settings.Write(L"Resolution", to_wstring(Selection(Resolution)));
         ok &= settings.Write(L"FPS", to_wstring(Selection(Fps)));
         ok &= settings.Write(L"Bitrate", Text(Rate));
+        ok &= settings.Write(L"StrictHardware", Checked(StrictHardware) ? L"1" : L"0");
 #ifdef TS6USB_HAVE_OPUS
         ok &= settings.Write(L"Audio", Checked(Sound) ? L"1" : L"0");
 #endif
@@ -149,7 +150,8 @@ struct App {
         for (int id : {DeviceLabel, Devices, Scan, PortLabel, Port})
             ShowWindow(Item(id), usb ? SW_SHOW : SW_HIDE);
         for (int id : {HostLabel, Host}) ShowWindow(Item(id), usb ? SW_HIDE : SW_SHOW);
-        for (int id : {Usb, Tcp, Devices, Port, Host, Screen, Refresh, Resolution, Fps, Rate, Sound, Test})
+        for (int id : {Usb, Tcp, Devices, Port, Host, Screen, Refresh, Resolution, Fps, Rate,
+                       Sound, StrictHardware, Test})
             EnableWindow(Item(id), idle);
 #ifndef TS6USB_HAVE_OPUS
         EnableWindow(Item(Sound), FALSE);
@@ -213,6 +215,7 @@ struct App {
         o.fps = rates[fps];
         o.kbps = Number(Text(Rate), "码率应为 1 至 65535 之间的整数。");
         o.audio = Checked(Sound);
+        o.strictHardware = Checked(StrictHardware);
         if (dry) o.seconds = 5;
         else if (Checked(Tcp)) {
             auto target = Text(Host);
@@ -235,6 +238,9 @@ struct App {
         if (line && pending.size() < 128) pending.push_back(*line);
         if (sample) {
             latest = *sample;
+            if ((sample->droppedVideo || sample->droppedAudio) && pending.size() < 128)
+                pending.push_back("发送队列丢弃视频 " + std::to_string(sample->droppedVideo) + " 帧，音频 "
+                                  + std::to_string(sample->droppedAudio) + " 包。");
             // Keep GUI counters cumulative across reporting intervals and reconnects.
             idrTotal += sample->idr;
             opusTotal += sample->opus;
@@ -425,7 +431,8 @@ struct App {
         place(Fps, w-313, 178, 78, 180);
         place(RateLabel, w-213, 179, 105);
         place(Rate, w-105, 178, 83);
-        place(Sound, 22, 215, w-44);
+        place(Sound, 22, 215, w-308);
+        place(StrictHardware, w-276, 215, 254);
         place(Start, 22, 254, 150, 38);
         place(Test, 182, 254, 150, 38);
         place(Tray, w-172, 254, 150, 38);
@@ -493,8 +500,11 @@ struct App {
         button(Sound, L"传输系统音频 (WASAPI Opus)", BS_AUTOCHECKBOX);
         CheckDlgButton(window, Sound, settings.Read(L"Audio", L"1") == L"1" ? BST_CHECKED : BST_UNCHECKED);
 #else
-        button(Sound, L"传输系统音频 (WASAPI Opus)  ·  当前版本未启用 Opus", BS_AUTOCHECKBOX);
+        button(Sound, L"传输系统音频 (当前版本未启用 Opus)", BS_AUTOCHECKBOX);
 #endif
+        button(StrictHardware, L"严格硬编模式 (禁止回退软编)", BS_AUTOCHECKBOX);
+        CheckDlgButton(window, StrictHardware, settings.Read(L"StrictHardware", L"1") == L"1"
+                       ? BST_CHECKED : BST_UNCHECKED);
         button(Start, L"开始推流", BS_OWNERDRAW);
         button(Test, L"本地测速 (5秒)");
         button(Tray, L"最小化到托盘");

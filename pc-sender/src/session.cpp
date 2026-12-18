@@ -2,24 +2,27 @@
 #include "audio_wasapi.h"
 #include "capture_dxgi.h"
 #include "encoder_mf.h"
+#include "send_queue.h"
 #include "usbmux.h"
+#include <exception>
 #include <mfapi.h>
 #include <mmsystem.h>
 #include <thread>
+#include <utility>
 
 namespace ts {
 namespace {
 using namespace std::chrono_literals;
 
-struct Controls {
+struct TransportThreads {
     Connection* socket;
-    const LogSink& log;
-    const std::atomic_bool& stopping;
+    SendQueue queue;
     std::atomic_bool disconnected{}, idr{};
     std::atomic_uint32_t bitrate{};
-    std::jthread reader;
-    Controls(Connection* s, const LogSink& sink, const std::atomic_bool& stop)
-        : socket(s), log(sink), stopping(stop) {
+    std::exception_ptr writeError;
+    std::jthread reader, writer;
+
+    explicit TransportThreads(Connection* s) : socket(s) {
         if (!s) return;
         reader = std::jthread([this] {
             try {
@@ -32,24 +35,37 @@ struct Controls {
                     default: throw std::runtime_error("Unexpected back-channel frame");
                     }
                 }
-            } catch (const std::exception&) { disconnected = true; }
+            } catch (const std::exception&) { Disconnect(); }
         });
-    }
-    ~Controls() { if (socket) socket->Shutdown(); } // jthread joins before socket destruction
-    void Send(Type type, uint8_t flags, uint32_t time, View data = {}) {
-        if (!socket || disconnected) return;
-        try { socket->SendFrame(type, flags, time, data); }
-        catch (const std::exception& e) {
-            disconnected = true;
-            if (!stopping) log(e.what());
+        try {
+            writer = std::jthread([this] {
+                try {
+                    while (auto frame = queue.WaitPop()) {
+                        const auto& h = frame->header;
+                        socket->SendFrame(h.type, h.flags, h.timestamp_us, frame->payload);
+                    }
+                } catch (...) {
+                    writeError = std::current_exception();
+                    Disconnect();
+                }
+            });
+        } catch (...) {
+            Disconnect(); // Unblock the reader before constructor unwinding joins it.
+            throw;
         }
     }
+    void Disconnect() {
+        if (disconnected.exchange(true)) return;
+        queue.Stop();
+        if (socket) socket->Shutdown();
+    }
+    ~TransportThreads() { Disconnect(); } // jthreads join before queue/socket destruction
 };
 
 void Stream(const Options& o, Desktop& desktop, Connection* socket,
             std::atomic_bool& stopping, const LogSink& log, const StatsSink& stats) {
     if (stopping) return;
-    Controls control(socket, log, stopping);
+    TransportThreads control(socket);
     Audio audio(o.audio, log);
     std::unique_ptr<Encoder> encoder;
     UINT sourceWidth = 0, sourceHeight = 0;
@@ -58,21 +74,25 @@ void Stream(const Options& o, Desktop& desktop, Connection* socket,
     uint64_t frames = 0, bytes = 0, keys = 0, packets = 0, totalFrames = 0;
     auto start = Clock::now(), last = start, next = start, ping = start;
     auto interval = std::chrono::nanoseconds(1000000000 / o.fps);
-    auto video = [&](const AccessUnit& au, uint32_t time) {
+    auto video = [&](AccessUnit&& au, uint32_t time) {
         if (!started && !au.idr) return;
         started = true;
-        control.Send(VIDEO_H264, au.idr ? FLAG_KEYFRAME : 0, time, au.data);
+        bytes += au.data.size();
+        if (socket) {
+            auto result = control.queue.Push(VIDEO_H264, au.idr ? FLAG_KEYFRAME : 0, time, std::move(au.data));
+            if (result.needKeyframe) encoder->ForceKeyframe();
+        }
         ++frames;
         ++totalFrames;
         keys += au.idr;
-        bytes += au.data.size();
     };
     auto status = [&](Clock::time_point now) {
         double seconds = std::chrono::duration<double>(now-last).count();
         if (seconds <= 0) return;
+        const auto drops = control.queue.TakeDrops();
         stats({o.seconds ? "testing" : "streaming", encoder ? encoder->Name() : "Waiting for desktop",
                config.width, config.height, double(frames)/seconds, double(bytes)*0.008/seconds,
-               keys, packets, socket && !control.disconnected});
+               keys, packets, socket && !control.disconnected, drops.droppedVideo, drops.droppedAudio});
         frames = bytes = keys = packets = 0;
         last = now;
     };
@@ -97,8 +117,12 @@ void Stream(const Options& o, Desktop& desktop, Connection* socket,
                     sourceHeight = d.Height;
                     config.width = o.width ? o.width : uint16_t(d.Width & ~1u);
                     config.height = o.height ? o.height : uint16_t(d.Height & ~1u);
-                    control.Send(STREAM_CONFIG, 0, timestamp, EncodeConfig(config));
-                    encoder = std::make_unique<Encoder>(desktop.Device(), d.Width, d.Height, config, video, log);
+                    if (socket) {
+                        const auto data = EncodeConfig(config);
+                        control.queue.Push(STREAM_CONFIG, 0, timestamp, Bytes(data.begin(), data.end()));
+                    }
+                    encoder = std::make_unique<Encoder>(desktop.Device(), d.Width, d.Height, config,
+                                                        o.strictHardware, video, log);
                     encoder->ForceKeyframe();
                     ping = Clock::now();
                 }
@@ -113,16 +137,27 @@ void Stream(const Options& o, Desktop& desktop, Connection* socket,
         if (encoder) encoder->Poll();
         audio.Poll([&](View packet, uint32_t time) {
             if (started) {
-                control.Send(AUDIO_OPUS, 0, time, packet);
+                if (socket) control.queue.Push(AUDIO_OPUS, 0, time, Bytes(packet.begin(), packet.end()));
                 ++packets;
             }
         });
         if (started && socket && now-ping >= 2s) {
-            control.Send(PING, 0, Timestamp());
+            control.queue.Push(PING, 0, Timestamp());
             ping = now;
         }
         if (now-last >= 2s) status(now);
         std::this_thread::sleep_for(1ms);
+    }
+    control.Disconnect();
+    if (control.writer.joinable()) control.writer.join();
+    // A short stall can end in a disconnect before the next stats interval.
+    const auto tail = control.queue.TakeDrops();
+    if (tail.droppedVideo || tail.droppedAudio)
+        log("Send queue dropped " + std::to_string(tail.droppedVideo) + " video, "
+            + std::to_string(tail.droppedAudio) + " audio since the last report");
+    if (!stopping && control.writeError) {
+        try { std::rethrow_exception(control.writeError); }
+        catch (const std::exception& e) { log(e.what()); }
     }
 }
 

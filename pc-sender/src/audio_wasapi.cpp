@@ -35,6 +35,14 @@ struct Audio::Impl {
         int error = 0;
         encoder.reset(opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error));
         if (!encoder) throw std::runtime_error(opus_strerror(error));
+        auto check = [](int result) {
+            if (result != OPUS_OK) throw std::runtime_error(opus_strerror(result));
+        };
+        auto* enc = encoder.get();
+        check(opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5)));
+        check(opus_encoder_ctl(enc, OPUS_SET_BITRATE(96000)));
+        check(opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1)));
+        check(opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5)));
         HR(client->Start());
     }
     ~Impl() { client->Stop(); }

@@ -12,8 +12,7 @@ std::string ConnectPlist(uint32_t id, uint16_t port);
 std::vector<Device> ParseDevices(const std::string& xml);
 std::vector<Device> ListDevices(const std::atomic_bool* stop = nullptr);
 
-struct Frame { Header header; Bytes payload; };
-// Socket lifetime extends past the reader thread. Shutdown interrupts blocking I/O.
+// Socket outlives both I/O threads. Shutdown interrupts blocking I/O.
 class Connection {
     friend std::vector<Device> ListDevices(const std::atomic_bool*);
     uintptr_t socket_;
