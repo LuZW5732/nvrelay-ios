@@ -1,6 +1,5 @@
 #include "audio_wasapi.h"
 #include "common.h"
-#include <iostream>
 #ifdef TS6USB_HAVE_OPUS
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -77,20 +76,20 @@ struct Audio::Impl {
     }
 #endif
 };
-Audio::Audio(bool enabled) {
+Audio::Audio(bool enabled, const LogSink& log) {
     if (!enabled) {
-        std::cerr << "Audio disabled (--no-audio)\n";
+        log("Audio disabled (--no-audio)");
         return;
     }
 #ifdef TS6USB_HAVE_OPUS
     try {
         impl_ = std::make_unique<Impl>();
-        std::cerr << "Audio: WASAPI loopback, Opus stereo 48 kHz / 20 ms\n";
+        log("Audio: WASAPI loopback, Opus stereo 48 kHz / 20 ms");
     } catch (const std::exception& e) {
-        std::cerr << "Audio disabled: " << e.what() << '\n';
+        log(std::string("Audio disabled: ") + e.what());
     }
 #else
-    std::cerr << "Audio disabled (built without Opus)\n";
+    log("Audio disabled (built without Opus)");
 #endif
 }
 Audio::~Audio() = default;

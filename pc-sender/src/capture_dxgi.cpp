@@ -1,15 +1,20 @@
 #include "capture_dxgi.h"
 #include <algorithm>
-#include <iostream>
 #include <vector>
 
 namespace ts {
-Desktop::Desktop(unsigned monitor) {
-    struct Screen {
-        ComPtr<IDXGIAdapter1> adapter;
-        ComPtr<IDXGIOutput> output;
-        bool primary;
-    };
+namespace {
+struct Screen {
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput> output;
+    DXGI_OUTPUT_DESC desc;
+};
+std::string Utf8(const wchar_t* value) {
+    char text[512]{};
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, text, sizeof text, nullptr, nullptr);
+    return text;
+}
+std::vector<Screen> Screens() {
     ComPtr<IDXGIFactory1> factory;
     HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     std::vector<Screen> screens;
@@ -26,16 +31,36 @@ Desktop::Desktop(unsigned monitor) {
             HR(status);
             DXGI_OUTPUT_DESC desc{};
             HR(output->GetDesc(&desc));
-            if (desc.AttachedToDesktop) screens.push_back({adapter, output, desc.Monitor == primary});
+            if (desc.AttachedToDesktop) screens.push_back({adapter, output, desc});
         }
     }
-    std::stable_partition(screens.begin(), screens.end(), [](auto& s) { return s.primary; });
+    std::stable_partition(screens.begin(), screens.end(), [primary](auto& s) {
+        return s.desc.Monitor == primary;
+    });
+    return screens;
+}
+} // namespace
+
+std::vector<MonitorInfo> ListMonitors() {
+    std::vector<MonitorInfo> monitors;
+    for (auto& screen : Screens()) {
+        DXGI_ADAPTER_DESC1 info{};
+        HR(screen.adapter->GetDesc1(&info));
+        const RECT& r = screen.desc.DesktopCoordinates;
+        monitors.push_back({unsigned(monitors.size()), Utf8(screen.desc.DeviceName),
+            unsigned(r.right - r.left), unsigned(r.bottom - r.top), Utf8(info.Description)});
+    }
+    return monitors;
+}
+
+Desktop::Desktop(unsigned monitor, const LogSink& log) {
+    auto screens = Screens();
     if (monitor >= screens.size()) throw std::runtime_error("No such attached monitor");
     auto& chosen = screens[monitor];
     HR(chosen.output.As(&output_));
     DXGI_ADAPTER_DESC1 info{};
     HR(chosen.adapter->GetDesc1(&info));
-    std::wcerr << L"Monitor " << monitor << L" on " << info.Description << L"\n";
+    log("Monitor " + std::to_string(monitor) + " on " + Utf8(info.Description));
     HR(D3D11CreateDevice(chosen.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_));

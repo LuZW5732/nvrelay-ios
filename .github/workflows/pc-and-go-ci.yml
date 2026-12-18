@@ -32,6 +32,8 @@ jobs:
         run: ctest --test-dir pc-sender/build -C Release --output-on-failure --no-tests=error
       - uses: actions/upload-artifact@v4
         with:
-          name: ts6usb-sender.exe
-          path: pc-sender/build/Release/ts6usb-sender.exe
+          name: ts6usb-sender-windows
+          path: |
+            pc-sender/build/Release/ts6usb-sender-gui.exe
+            pc-sender/build/Release/ts6usb-sender.exe
           if-no-files-found: error

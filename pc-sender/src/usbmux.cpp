@@ -21,21 +21,53 @@ struct Winsock {
     }
     ~Winsock() { WSACleanup(); }
 };
-void Transfer(SOCKET s, char* data, size_t len, bool writing) {
-    while (len) {
-        int n = writing ? send(s, data, int(len), 0) : recv(s, data, int(len), 0);
-        if (n == SOCKET_ERROR) SocketError(writing ? "send" : "recv");
-        if (!n) throw std::runtime_error("Peer disconnected");
-        data += n;
-        len -= size_t(n);
+struct Cancellation {
+    const std::atomic_bool* stop;
+    const std::atomic_bool* closed = nullptr;
+    void Check() const {
+        if ((stop && *stop) || (closed && *closed)) SocketError("Cancelled", WSA_OPERATION_ABORTED);
     }
+};
+
+// Only poll on backpressure or pending input. A stopped session can interrupt
+// a partial plist, a full send buffer or a silent control channel.
+bool Ready(SOCKET s, SHORT events, int timeout, Cancellation cancel) {
+    WSAPOLLFD fd{s, events, 0};
+    while (timeout != 0) {
+        cancel.Check();
+        int slice = timeout < 0 ? 40 : std::min(timeout, 40);
+        int result = WSAPoll(&fd, 1, slice);
+        if (result == SOCKET_ERROR) SocketError("WSAPoll");
+        if (result) return (fd.revents & events) != 0;
+        if (timeout > 0) timeout -= slice;
+    }
+    return false;
 }
-void Write(SOCKET s, const void* data, size_t len) {
-    Transfer(s, const_cast<char*>(static_cast<const char*>(data)), len, true);
-}
-void Read(SOCKET s, void* data, size_t len) {
-    Transfer(s, static_cast<char*>(data), len, false);
-}
+struct Transport {
+    SOCKET socket;
+    Cancellation cancel;
+    void Transfer(char* data, size_t len, bool writing, int timeout) const {
+        while (len) {
+            cancel.Check();
+            int n = writing ? send(socket, data, int(len), 0) : recv(socket, data, int(len), 0);
+            if (n == SOCKET_ERROR) {
+                if (WSAGetLastError() != WSAEWOULDBLOCK) SocketError(writing ? "send" : "recv");
+                if (!Ready(socket, writing ? POLLWRNORM : POLLRDNORM, timeout, cancel))
+                    throw std::runtime_error("Socket timed out or disconnected");
+                continue;
+            }
+            if (!n) throw std::runtime_error("Peer disconnected");
+            data += n;
+            len -= size_t(n);
+        }
+    }
+    void Write(const void* data, size_t len) const {
+        Transfer(const_cast<char*>(static_cast<const char*>(data)), len, true, 3000);
+    }
+    void Read(void* data, size_t len, int timeout = -1) const {
+        Transfer(static_cast<char*>(data), len, false, timeout);
+    }
+};
 
 std::string Plist(std::string body) {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -44,17 +76,17 @@ std::string Plist(std::string body) {
         "<key>MessageType</key>" + body + "</dict></plist>";
 }
 // usbmuxd's envelope uses host (little-endian x64) words, unlike the TSUSB tunnel.
-std::string Request(SOCKET s, const std::string& xml) {
+std::string Request(Transport io, const std::string& xml, int timeout) {
     struct Envelope { uint32_t length, version, message, tag; };
     static_assert(sizeof(Envelope) == 16);
     Envelope h{uint32_t(xml.size()+16), 1, 8, 1};
-    Write(s, &h, sizeof h);
-    Write(s, xml.data(), xml.size());
-    Read(s, &h, sizeof h);
+    io.Write(&h, sizeof h);
+    io.Write(xml.data(), xml.size());
+    io.Read(&h, sizeof h, timeout);
     if (h.length <= 16 || h.length > MaxPayload || h.tag != 1 || h.version != 1 || h.message != 8)
         throw std::runtime_error("Invalid usbmuxd response");
     std::string result(h.length - 16, '\0');
-    Read(s, result.data(), result.size());
+    io.Read(result.data(), result.size(), timeout);
     return result;
 }
 
@@ -139,35 +171,58 @@ std::vector<Device> ParseDevices(const std::string& xml) {
     return devices;
 }
 
-Connection::Connection(const std::string& host, uint16_t port) : socket_(INVALID_SOCKET) {
+Connection::Connection(const std::string& host, uint16_t port, const std::atomic_bool* stop)
+    : socket_(INVALID_SOCKET), stop_(stop) {
     static Winsock runtime;
-    addrinfo hints{}, *list = nullptr;
+    Cancellation cancel{stop};
+    cancel.Check();
+    std::wstring address(host.size(), L'\0');
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host.data(), int(host.size()),
+                                     address.data(), int(address.size()));
+    if (!length) throw std::invalid_argument("Invalid TCP host");
+    address.resize(length);
+    ADDRINFOEXW hints{}, *list = nullptr;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
-    if (int e = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &list))
-        SocketError("getaddrinfo", e);
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> guard(list, freeaddrinfo);
-    for (auto a = list; a; a = a->ai_next) {
-        SOCKET s = socket(a->ai_family, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) continue;
-        u_long nonblocking = 1;
-        bool connected = false;
-        if (!ioctlsocket(s, FIONBIO, &nonblocking)) {
-            connected = connect(s, a->ai_addr, int(a->ai_addrlen)) == 0;
-            if (!connected && WSAGetLastError() == WSAEWOULDBLOCK) {
-                WSAPOLLFD fd{s, POLLWRNORM, 0};
-                connected = WSAPoll(&fd, 1, 2000) > 0 && (fd.revents & POLLWRNORM)
-                            && !(fd.revents & (POLLERR | POLLHUP | POLLNVAL));
+    OVERLAPPED request{};
+    request.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!request.hEvent) throw std::runtime_error("Cannot create DNS event");
+    HANDLE lookup{};
+    auto service = std::to_wstring(port);
+    int error = GetAddrInfoExW(address.c_str(), service.c_str(), NS_ALL, nullptr, &hints,
+                               &list, nullptr, &request, nullptr, &lookup);
+    if (error == WSA_IO_PENDING) {
+        while (WaitForSingleObject(request.hEvent, 40) == WAIT_TIMEOUT) {
+            if (stop && *stop) {
+                GetAddrInfoExCancel(&lookup);
+                // The resolver owns references to request and list until completion.
+                WaitForSingleObject(request.hEvent, INFINITE);
+                break;
             }
         }
-        nonblocking = 0;
-        if (!connected || ioctlsocket(s, FIONBIO, &nonblocking)) { closesocket(s); continue; }
+        error = GetAddrInfoExOverlappedResult(&request);
+    }
+    CloseHandle(request.hEvent);
+    std::unique_ptr<ADDRINFOEXW, decltype(&FreeAddrInfoExW)> guard(list, FreeAddrInfoExW);
+    if (error) SocketError("getaddrinfo", error);
+    for (auto a = list; a; a = a->ai_next) {
+        cancel.Check();
+        SOCKET s = socket(a->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) continue;
         try {
+            u_long nonblocking = 1;
+            if (ioctlsocket(s, FIONBIO, &nonblocking)) SocketError("ioctlsocket");
+            if (connect(s, a->ai_addr, int(a->ai_addrlen))) {
+                int failure = 0, size = sizeof failure;
+                if (WSAGetLastError() != WSAEWOULDBLOCK || !Ready(s, POLLWRNORM, 2000, cancel) ||
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&failure), &size) || failure) {
+                    closesocket(s);
+                    continue;
+                }
+            }
             Option(s, IPPROTO_TCP, TCP_NODELAY, 1);
             Option(s, SOL_SOCKET, SO_SNDBUF, 256*1024);
             Option(s, SOL_SOCKET, SO_RCVBUF, 64*1024);
-            Option(s, SOL_SOCKET, SO_SNDTIMEO, 3000);
-            Option(s, SOL_SOCKET, SO_RCVTIMEO, 0);
         } catch (...) { closesocket(s); throw; }
         socket_ = s;
         return;
@@ -175,23 +230,21 @@ Connection::Connection(const std::string& host, uint16_t port) : socket_(INVALID
     throw std::runtime_error("Cannot connect to " + host + ":" + std::to_string(port));
 }
 Connection::~Connection() { closesocket(socket_); }
-void Connection::Shutdown() noexcept { shutdown(socket_, SD_BOTH); }
+void Connection::Shutdown() noexcept { shutdown_ = true; shutdown(socket_, SD_BOTH); }
 
-std::vector<Device> ListDevices() {
-    Connection c(daemonHost, daemonPort);
+std::vector<Device> ListDevices(const std::atomic_bool* stop) {
+    Connection c(daemonHost, daemonPort, stop);
     // ListDevices uses its own socket. Connect switches a new socket into raw mode.
-    Option(c.socket_, SOL_SOCKET, SO_RCVTIMEO, 3000);
-    return ParseDevices(Request(c.socket_, ListPlist()));
+    return ParseDevices(Request({c.socket_, {stop}}, ListPlist(), 3000));
 }
-std::unique_ptr<Connection> Connection::Usb(const std::string& serial, uint16_t port) {
-    for (auto& d : ListDevices()) {
+std::unique_ptr<Connection> Connection::Usb(const std::string& serial, uint16_t port,
+                                             const std::atomic_bool* stop) {
+    for (auto& d : ListDevices(stop)) {
         if (!serial.empty() && d.serial != serial) continue;
-        auto c = std::make_unique<Connection>(daemonHost, daemonPort);
-        Option(c->socket_, SOL_SOCKET, SO_RCVTIMEO, 5000);
-        auto doc = Document(Request(c->socket_, ConnectPlist(d.id, port)));
+        auto c = std::make_unique<Connection>(daemonHost, daemonPort, stop);
+        auto doc = Document(Request({c->socket_, {stop}}, ConnectPlist(d.id, port), 5000));
         auto code = Number(Value(doc.Get(), L"/plist/dict/key[.='Number']/following-sibling::*[1]"));
         if (code) throw std::runtime_error("usbmuxd Connect result " + std::to_string(code));
-        Option(c->socket_, SOL_SOCKET, SO_RCVTIMEO, 0);
         return c;
     }
     throw std::runtime_error("No matching USB iOS device");
@@ -200,16 +253,18 @@ void Connection::SendFrame(Type type, uint8_t flags, uint32_t timestamp, View pa
     if (payload.size() > MaxPayload) throw std::length_error("TSUSB payload too large");
     auto header = EncodeHeader({type, flags, timestamp, uint32_t(payload.size())});
     std::lock_guard lock(send_);
-    Write(socket_, header.data(), header.size());
-    Write(socket_, payload.data(), payload.size());
+    Transport io{socket_, {stop_, &shutdown_}};
+    io.Write(header.data(), header.size());
+    io.Write(payload.data(), payload.size());
 }
 Frame Connection::RecvFrame() {
     std::lock_guard lock(recv_);
+    Transport io{socket_, {stop_, &shutdown_}};
     std::array<uint8_t,16> raw{};
-    Read(socket_, raw.data(), raw.size());
+    io.Read(raw.data(), raw.size());
     Frame f{DecodeHeader(raw), {}};
     f.payload.resize(f.header.payload_len);
-    Read(socket_, f.payload.data(), f.payload.size());
+    io.Read(f.payload.data(), f.payload.size());
     return f;
 }
 } // namespace ts

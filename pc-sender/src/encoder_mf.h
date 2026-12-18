@@ -1,4 +1,5 @@
 #pragma once
+#include "session.h"
 #include "common.h"
 #include "protocol.h"
 #include <d3d11.h>
@@ -20,7 +21,7 @@ class Encoder {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    Encoder(ID3D11Device*, UINT sourceWidth, UINT sourceHeight, StreamConfigPayload, VideoSink);
+    Encoder(ID3D11Device*, UINT sourceWidth, UINT sourceHeight, StreamConfigPayload, VideoSink, const LogSink& log);
     ~Encoder();
     std::string Name() const;
     void ForceKeyframe();
